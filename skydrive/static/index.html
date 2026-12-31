@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SKYDRIVE</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand">SKYDRIVE</span>
+      <span id="conn-badge" class="badge badge-off">OFFLINE</span>
+      <span id="status-msg" class="status-text">INIT</span>
+    </div>
+
+    <div class="topbar-center">
+      <div class="seg-group" role="group" aria-label="Control mode">
+        <button id="btn-mode-ik" class="seg active" data-mode="ik">IK <kbd>M</kbd></button>
+        <button id="btn-mode-joint" class="seg" data-mode="joint">JOINT</button>
+      </div>
+
+      <div class="seg-group" role="group" aria-label="Step size">
+        <button class="seg" data-step="fine"><kbd>1</kbd> FINE</button>
+        <button class="seg active" data-step="med"><kbd>2</kbd> MED</button>
+        <button class="seg" data-step="coarse"><kbd>3</kbd> COARSE</button>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btn-home" class="action-btn">HOME <kbd>H</kbd></button>
+      <button id="btn-stop" class="action-btn action-warn">STOP <kbd>X</kbd></button>
+      <button id="btn-torque" class="action-btn action-on">TORQUE: ON</button>
+    </div>
+  </header>
+
+  <main class="cameras">
+    <section class="cam-panel">
+      <div class="cam-bar">
+        <span class="cam-title">OVERHEAD</span>
+        <div class="cam-tools">
+          <button id="btn-xy-yaw" class="mini-btn" title="Rotate WASD plane to match overhead view">XY 0&deg;</button>
+          <button class="mini-btn" data-rotate="fixed" title="Rotate image 90 deg">ROT</button>
+        </div>
+      </div>
+      <div class="cam-frame">
+        <img id="img-fixed" src="/stream/fixed" alt="Overhead camera" />
+        <div class="axis-tag axis-n">W &uarr;</div>
+        <div class="axis-tag axis-s">S &darr;</div>
+        <div class="axis-tag axis-w">A &larr;</div>
+        <div class="axis-tag axis-e">D &rarr;</div>
+      </div>
+    </section>
+
+    <section class="cam-panel">
+      <div class="cam-bar">
+        <span class="cam-title">HAND-EYE</span>
+        <div class="cam-tools">
+          <button id="btn-reticle" class="mini-btn active" title="Toggle center crosshair">CROSS</button>
+          <button class="mini-btn" data-rotate="handeye" title="Rotate image 90 deg">ROT</button>
+        </div>
+      </div>
+      <div class="cam-frame">
+        <img id="img-handeye" src="/stream/handeye" alt="Hand-eye camera" />
+        <div id="reticle" class="reticle"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="dock">
+    <div id="controls-ik" class="controls-row">
+      <div class="cluster">
+        <div class="cluster-label">XY</div>
+        <div class="wasd-grid">
+          <span></span>
+          <button class="key-btn" data-key="w"><kbd>W</kbd><span>FWD</span></button>
+          <span></span>
+          <button class="key-btn" data-key="a"><kbd>A</kbd><span>LEFT</span></button>
+          <button class="key-btn" data-key="s"><kbd>S</kbd><span>BACK</span></button>
+          <button class="key-btn" data-key="d"><kbd>D</kbd><span>RIGHT</span></button>
+        </div>
+      </div>
+
+      <div class="cluster">
+        <div class="cluster-label">Z</div>
+        <div class="col-grid">
+          <button class="key-btn" data-key="r"><kbd>R</kbd><span>UP</span></button>
+          <button class="key-btn" data-key="f"><kbd>F</kbd><span>DOWN</span></button>
+        </div>
+      </div>
+
+      <div class="cluster">
+        <div class="cluster-label">ROLL</div>
+        <div class="row-grid">
+          <button class="key-btn" data-key="q"><kbd>Q</kbd><span>CCW</span></button>
+          <button class="key-btn" data-key="e"><kbd>E</kbd><span>CW</span></button>
+        </div>
+      </div>
+
+      <div class="cluster">
+        <div class="cluster-label">PITCH</div>
+        <div class="col-grid">
+          <button class="key-btn" data-key="t"><kbd>T</kbd><span>UP</span></button>
+          <button class="key-btn" data-key="g"><kbd>G</kbd><span>DOWN</span></button>
+        </div>
+      </div>
+
+      <div class="cluster">
+        <div class="cluster-label">GRIP</div>
+        <div class="grip-grid">
+          <button class="key-btn" data-key="j"><kbd>J</kbd><span>OPEN</span></button>
+          <button class="key-btn" data-key="k"><kbd>K</kbd><span>CLOSE</span></button>
+          <button class="key-btn key-sub" data-key="o"><kbd>O</kbd><span>FULL</span></button>
+          <button class="key-btn key-sub" data-key="c"><kbd>C</kbd><span>SHUT</span></button>
+        </div>
+      </div>
+    </div>
+
+    <div id="controls-joint" class="controls-row hidden">
+      <div class="cluster">
+        <div class="cluster-label">PAN</div>
+        <div class="row-grid">
+          <button class="key-btn" data-key="a"><kbd>A</kbd><span>+</span></button>
+          <button class="key-btn" data-key="d"><kbd>D</kbd><span>-</span></button>
+        </div>
+      </div>
+      <div class="cluster">
+        <div class="cluster-label">LIFT</div>
+        <div class="col-grid">
+          <button class="key-btn" data-key="w"><kbd>W</kbd><span>+</span></button>
+          <button class="key-btn" data-key="s"><kbd>S</kbd><span>-</span></button>
+        </div>
+      </div>
+      <div class="cluster">
+        <div class="cluster-label">ELBOW</div>
+        <div class="col-grid">
+          <button class="key-btn" data-key="r"><kbd>R</kbd><span>+</span></button>
+          <button class="key-btn" data-key="f"><kbd>F</kbd><span>-</span></button>
+        </div>
+      </div>
+      <div class="cluster">
+        <div class="cluster-label">W-FLEX</div>
+        <div class="col-grid">
+          <button class="key-btn" data-key="t"><kbd>T</kbd><span>+</span></button>
+          <button class="key-btn" data-key="g"><kbd>G</kbd><span>-</span></button>
+        </div>
+      </div>
+      <div class="cluster">
+        <div class="cluster-label">W-ROLL</div>
+        <div class="row-grid">
+          <button class="key-btn" data-key="q"><kbd>Q</kbd><span>-</span></button>
+          <button class="key-btn" data-key="e"><kbd>E</kbd><span>+</span></button>
+        </div>
+      </div>
+      <div class="cluster">
+        <div class="cluster-label">GRIP</div>
+        <div class="row-grid">
+          <button class="key-btn" data-key="j"><kbd>J</kbd><span>OPEN</span></button>
+          <button class="key-btn" data-key="k"><kbd>K</kbd><span>CLOSE</span></button>
+        </div>
+      </div>
+    </div>
+
+    <aside class="telemetry">
+      <div class="tele-grid">
+        <div class="tele-cell"><span class="tele-k">X</span><span id="t-x" class="tele-v">0.0</span></div>
+        <div class="tele-cell"><span class="tele-k">Y</span><span id="t-y" class="tele-v">0.0</span></div>
+        <div class="tele-cell"><span class="tele-k">Z</span><span id="t-z" class="tele-v">0.0</span></div>
+        <div class="tele-cell"><span class="tele-k">PITCH</span><span id="t-pitch" class="tele-v">0.0</span></div>
+        <div class="tele-cell"><span class="tele-k">ROLL</span><span id="t-roll" class="tele-v">0.0</span></div>
+        <div class="tele-cell"><span class="tele-k">GRIP</span><span id="t-grip" class="tele-v">0%</span></div>
+      </div>
+      <div class="joint-strip" id="joint-strip">
+        <span>J1 <b id="j-pan">0</b></span>
+        <span>J2 <b id="j-lift">0</b></span>
+        <span>J3 <b id="j-elbow">0</b></span>
+        <span>J4 <b id="j-wflex">0</b></span>
+        <span>J5 <b id="j-wroll">0</b></span>
+        <span>J6 <b id="j-grip">0</b></span>
+      </div>
+    </aside>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
