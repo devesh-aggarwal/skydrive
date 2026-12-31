@@ -5,9 +5,6 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import logging
-import re
-import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -43,8 +40,14 @@ def is_macbook_camera_name(name: str) -> bool:
     return any(good in low for good in _MACBOOK_INCLUDE)
 
 
+def _sort_avf_devices_for_opencv(devices: list[tuple[str, str, str]]) -> list[tuple[int, str, str, str]]:
+    """Sort (unique_id, localized_name, model_id) by uniqueID ascending to match OpenCV CAP_AVFOUNDATION."""
+    ordered = sorted(devices, key=lambda d: d[0])
+    return [(idx, uid, name, model) for idx, (uid, name, model) in enumerate(ordered)]
+
+
 def _list_avfoundation_cameras_objc() -> list[tuple[int, str]]:
-    """Query macOS AVFoundation video devices in-process (same order as OpenCV CAP_AVFOUNDATION)."""
+    """Query macOS AVFoundation video devices in OpenCV's exact CAP_AVFOUNDATION index order (sorted by uniqueID)."""
     objc_path = ctypes.util.find_library("objc")
     if not objc_path:
         return []
@@ -73,66 +76,37 @@ def _list_avfoundation_cameras_objc() -> list[tuple[int, str]]:
 
     count = msg_i(arr, objc.sel_registerName(b"count"))
     sel_at = objc.sel_registerName(b"objectAtIndex:")
+    sel_uid = objc.sel_registerName(b"uniqueID")
     sel_name = objc.sel_registerName(b"localizedName")
+    sel_model = objc.sel_registerName(b"modelID")
     sel_utf8 = objc.sel_registerName(b"UTF8String")
 
-    out: list[tuple[int, str]] = []
+    raw_devs: list[tuple[str, str, str]] = []
     for i in range(count):
         dev = msg_1i(arr, sel_at, i)
-        ns_name = msg_0(dev, sel_name)
-        raw = msg_s(ns_name, sel_utf8)
-        if raw:
-            out.append((i, raw.decode("utf-8", errors="replace").strip()))
-    return out
+        uid_b = msg_s(msg_0(dev, sel_uid), sel_utf8)
+        name_b = msg_s(msg_0(dev, sel_name), sel_utf8)
+        model_b = msg_s(msg_0(dev, sel_model), sel_utf8)
+        uid = uid_b.decode("utf-8", errors="replace").strip() if uid_b else ""
+        name = name_b.decode("utf-8", errors="replace").strip() if name_b else ""
+        model = model_b.decode("utf-8", errors="replace").strip() if model_b else ""
+        raw_devs.append((uid, name, model))
 
-
-def _list_avfoundation_cameras_ffmpeg() -> list[tuple[int, str]]:
-    """Fallback AVFoundation video device probe via ffmpeg."""
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if not ffmpeg_bin:
-        for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
-            if shutil.which(cand):
-                ffmpeg_bin = cand
-                break
-    if not ffmpeg_bin:
-        return []
-    proc = subprocess.run(
-        [ffmpeg_bin, "-f", "avfoundation", "-list_devices", "true", "-i", ""],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    out = (proc.stderr or "") + "\n" + (proc.stdout or "")
-    in_video = False
-    cams: list[tuple[int, str]] = []
-    for line in out.splitlines():
-        if "AVFoundation video devices:" in line:
-            in_video = True
-            continue
-        if "AVFoundation audio devices:" in line:
-            break
-        if in_video:
-            m = re.search(r"\[(\d+)\]\s+(.+)$", line)
-            if m:
-                cams.append((int(m.group(1)), m.group(2).strip()))
-    return cams
+    return [(idx, name) for idx, _uid, name, _model in _sort_avf_devices_for_opencv(raw_devs)]
 
 
 def detect_macbook_camera() -> tuple[int, str] | None:
-    """Detect the OpenCV AVFoundation index of the built-in MacBook camera (never a monitor camera)."""
+    """Detect the OpenCV CAP_AVFOUNDATION index of the built-in MacBook camera (never a monitor or iPhone camera)."""
     if sys.platform != "darwin":
         return None
-    for probe in (_list_avfoundation_cameras_objc, _list_avfoundation_cameras_ffmpeg):
-        try:
-            devices = probe()
-        except Exception as exc:
-            logger.warning("AVFoundation camera probe (%s) failed: %s", probe.__name__, exc)
-            continue
-        for idx, dev_name in devices:
-            if is_macbook_camera_name(dev_name):
-                return idx, dev_name
-        if devices:
-            return None
+    try:
+        devices = _list_avfoundation_cameras_objc()
+    except Exception as exc:
+        logger.warning("AVFoundation camera probe failed: %s", exc)
+        return None
+    for idx, dev_name in devices:
+        if is_macbook_camera_name(dev_name):
+            return idx, dev_name
     return None
 
 

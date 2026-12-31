@@ -288,7 +288,7 @@ def test_stale_upward_trim_does_not_false_trigger_contact() -> None:
 
 def test_no_stick_slip_jitter_and_macbook_cam_filter() -> None:
     """Verify trim deadband stops stick-slip jitter and MacBook camera filter rejects monitor cameras."""
-    from skydrive.cameras import is_macbook_camera_name
+    from skydrive.cameras import _sort_avf_devices_for_opencv, is_macbook_camera_name
 
     # MacBook camera filter: accepts built-in MacBook/FaceTime, strictly rejects monitor/Desk View/iPhone
     assert is_macbook_camera_name("MacBook Pro Camera")
@@ -299,6 +299,18 @@ def test_no_stick_slip_jitter_and_macbook_cam_filter() -> None:
     assert not is_macbook_camera_name("MacBook Pro Desk View Camera")
     assert not is_macbook_camera_name("Devesh’s iPhone Camera")
     assert not is_macbook_camera_name("Capture screen 0")
+
+    # OpenCV CAP_AVFOUNDATION sorts devices by uniqueID ascending:
+    # iPhone ('13CC...') sorts BEFORE MacBook ('6C70...'), so MacBook is index 4, NOT index 3!
+    ordered = _sort_avf_devices_for_opencv([
+        ("0x114000032e69005", "icspring camera", "UVC"),
+        ("0x113000032e69221", "icspring camera", "UVC"),
+        ("0x2014000015bc0000", "Studio Display Camera", "UVC"),
+        ("6C707041-05AC-0010-0008-000000000001", "MacBook Pro Camera", "MacBook Pro Camera"),
+        ("13CC7557-1BBB-4705-806C-E20000000001", "Devesh’s iPhone Camera", "iPhone18,1"),
+    ])
+    mb_matches = [(idx, name) for idx, _u, name, _m in ordered if is_macbook_camera_name(name)]
+    assert mb_matches == [(4, "MacBook Pro Camera")], f"Wrong OpenCV uniqueID index: {ordered}"
 
     # Stick-slip jitter test: settled arm with sub-deadband stiction error (0.8 deg) must NOT wind up trim_q
     q_hold = np.array([-17.6, -1.5, 6.3, 42.1, -7.7, 50.0], dtype=np.float64)
