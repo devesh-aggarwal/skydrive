@@ -79,14 +79,9 @@
     const prevEnabled = macbookEnabled;
     macbookEnabled = available && enabled;
 
-    btn.disabled = !available;
-    if (!available) {
-      btn.textContent = "MACBOOK CAM: N/A";
-      btn.classList.remove("active");
-    } else {
-      btn.textContent = macbookEnabled ? "MACBOOK CAM: ON" : "MACBOOK CAM: OFF";
-      btn.classList.toggle("active", macbookEnabled);
-    }
+    btn.disabled = false;
+    btn.textContent = macbookEnabled ? "MACBOOK CAM: ON" : "MACBOOK CAM: OFF";
+    btn.classList.toggle("active", macbookEnabled);
 
     panel.classList.toggle("hidden", !macbookEnabled);
     grid.classList.toggle("three-cams", macbookEnabled);
@@ -396,10 +391,9 @@
     send({ cmd: "set_torque", enabled: !torque });
   });
   document.getElementById("btn-macbook-cam").addEventListener("click", () => {
-    if (!macbookAvailable) return;
     const next = !macbookEnabled;
     send({ cmd: "set_cam_enabled", cam: "macbook", enabled: next });
-    showToast(next ? "MACBOOK CAMERA ON" : "MACBOOK CAMERA OFF", "info", 1000);
+    showToast(next ? "ENABLING MACBOOK CAMERA..." : "MACBOOK CAMERA OFF", "info", 1000);
   });
   document.getElementById("btn-guide").addEventListener("click", () => {
     const modal = document.getElementById("guide-modal");

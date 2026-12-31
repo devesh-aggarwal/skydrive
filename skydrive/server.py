@@ -217,10 +217,11 @@ def create_app(
         elif cmd == "set_cam_enabled":
             cam = str(msg.get("cam", ""))
             enabled = bool(msg.get("enabled", False))
-            if cam in cameras.workers:
+            if cam == "macbook":
                 actual = cameras.set_enabled(cam, enabled)
-                if cam == "macbook":
-                    save_settings({"macbook_cam_enabled": actual})
+                save_settings({"macbook_cam_enabled": actual})
+            elif cam in cameras.workers:
+                cameras.set_enabled(cam, enabled)
         elif cmd == "set_xy_yaw":
             yaw = _finite_float(msg.get("yaw_deg", 0.0)) % 360.0
             robot.set_xy_yaw(yaw)

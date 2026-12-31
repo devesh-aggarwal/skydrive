@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import logging
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -40,34 +43,96 @@ def is_macbook_camera_name(name: str) -> bool:
     return any(good in low for good in _MACBOOK_INCLUDE)
 
 
+def _list_avfoundation_cameras_objc() -> list[tuple[int, str]]:
+    """Query macOS AVFoundation video devices in-process (same order as OpenCV CAP_AVFOUNDATION)."""
+    objc_path = ctypes.util.find_library("objc")
+    if not objc_path:
+        return []
+    objc = ctypes.cdll.LoadLibrary(objc_path)
+    ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AVFoundation.framework/AVFoundation")
+    ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Foundation.framework/Foundation")
+
+    objc.objc_getClass.restype = ctypes.c_void_p
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+
+    msg_0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+    msg_1 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+    msg_i = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+    msg_1i = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(("objc_msgSend", objc))
+    msg_s = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+    msg_str = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(("objc_msgSend", objc))
+
+    ns_string = objc.objc_getClass(b"NSString")
+    media_video = msg_str(ns_string, objc.sel_registerName(b"stringWithUTF8String:"), b"vide")
+    av_device = objc.objc_getClass(b"AVCaptureDevice")
+    arr = msg_1(av_device, objc.sel_registerName(b"devicesWithMediaType:"), media_video)
+    if not arr:
+        return []
+
+    count = msg_i(arr, objc.sel_registerName(b"count"))
+    sel_at = objc.sel_registerName(b"objectAtIndex:")
+    sel_name = objc.sel_registerName(b"localizedName")
+    sel_utf8 = objc.sel_registerName(b"UTF8String")
+
+    out: list[tuple[int, str]] = []
+    for i in range(count):
+        dev = msg_1i(arr, sel_at, i)
+        ns_name = msg_0(dev, sel_name)
+        raw = msg_s(ns_name, sel_utf8)
+        if raw:
+            out.append((i, raw.decode("utf-8", errors="replace").strip()))
+    return out
+
+
+def _list_avfoundation_cameras_ffmpeg() -> list[tuple[int, str]]:
+    """Fallback AVFoundation video device probe via ffmpeg."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+            if shutil.which(cand):
+                ffmpeg_bin = cand
+                break
+    if not ffmpeg_bin:
+        return []
+    proc = subprocess.run(
+        [ffmpeg_bin, "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    out = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    in_video = False
+    cams: list[tuple[int, str]] = []
+    for line in out.splitlines():
+        if "AVFoundation video devices:" in line:
+            in_video = True
+            continue
+        if "AVFoundation audio devices:" in line:
+            break
+        if in_video:
+            m = re.search(r"\[(\d+)\]\s+(.+)$", line)
+            if m:
+                cams.append((int(m.group(1)), m.group(2).strip()))
+    return cams
+
+
 def detect_macbook_camera() -> tuple[int, str] | None:
     """Detect the OpenCV AVFoundation index of the built-in MacBook camera (never a monitor camera)."""
     if sys.platform != "darwin":
         return None
-    try:
-        proc = subprocess.run(
-            ["ffmpeg", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        out = (proc.stderr or "") + "\n" + (proc.stdout or "")
-        in_video = False
-        for line in out.splitlines():
-            if "AVFoundation video devices:" in line:
-                in_video = True
-                continue
-            if "AVFoundation audio devices:" in line:
-                break
-            if in_video:
-                m = re.search(r"\[(\d+)\]\s+(.+)$", line)
-                if m:
-                    idx = int(m.group(1))
-                    dev_name = m.group(2).strip()
-                    if is_macbook_camera_name(dev_name):
-                        return idx, dev_name
-    except Exception as exc:
-        logger.debug("ffmpeg AVFoundation camera probe failed: %s", exc)
+    for probe in (_list_avfoundation_cameras_objc, _list_avfoundation_cameras_ffmpeg):
+        try:
+            devices = probe()
+        except Exception as exc:
+            logger.warning("AVFoundation camera probe (%s) failed: %s", probe.__name__, exc)
+            continue
+        for idx, dev_name in devices:
+            if is_macbook_camera_name(dev_name):
+                return idx, dev_name
+        if devices:
+            return None
     return None
 
 
@@ -278,6 +343,7 @@ class _CameraWorker:
 
 class CameraManager:
     def __init__(self, specs: list[CameraSpec], mock: bool = False) -> None:
+        self.mock = mock
         self.workers: dict[str, _CameraWorker] = {s.name: _CameraWorker(s, mock=mock) for s in specs}
 
     def preopen(self) -> None:
@@ -307,10 +373,48 @@ class CameraManager:
         w = self.workers.get(name)
         return w.rotate_90() if w else 0
 
+    def ensure_macbook_camera(
+        self,
+        width: int = 640,
+        height: int = 480,
+        fps: int = 30,
+        rotation_deg: int = 0,
+    ) -> _CameraWorker | None:
+        """Re-detect built-in MacBook camera on demand (e.g. if lid was opened after startup)."""
+        if self.mock:
+            return self.workers.get("macbook")
+        detected = detect_macbook_camera()
+        if detected is None:
+            return None
+        mb_idx, mb_label = detected
+        existing = self.workers.get("macbook")
+        if existing is not None:
+            existing.spec.index_or_path = mb_idx
+            existing.spec.device_label = mb_label
+            return existing
+        spec = CameraSpec(
+            "macbook",
+            mb_idx,
+            width=width,
+            height=height,
+            fps=fps,
+            rotation_deg=rotation_deg,
+            enabled=False,
+            device_label=mb_label,
+        )
+        worker = _CameraWorker(spec, mock=False)
+        self.workers["macbook"] = worker
+        return worker
+
     def set_enabled(self, name: str, enabled: bool) -> bool:
-        w = self.workers.get(name)
-        if not w:
-            return False
+        if name == "macbook" and enabled and not self.mock:
+            w = self.ensure_macbook_camera()
+            if w is None:
+                return False
+        else:
+            w = self.workers.get(name)
+            if not w:
+                return False
         return w.set_enabled(enabled)
 
     def status(self) -> dict[str, dict[str, object]]:

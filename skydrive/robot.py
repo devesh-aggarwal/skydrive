@@ -105,6 +105,7 @@ class RobotController:
         self.present_q: np.ndarray = HOME_Q.copy()
         self._prev_measured_q: np.ndarray = HOME_Q.copy()
         self._meas_vel_deg_s: np.ndarray = np.zeros(6, dtype=np.float64)
+        self._smooth_vel_deg_s: np.ndarray = np.zeros(6, dtype=np.float64)
         self.target_q: np.ndarray = HOME_Q.copy()
         self.cmd_q: np.ndarray = HOME_Q.copy()
         self.trim_q: np.ndarray = np.zeros(6, dtype=np.float64)
@@ -142,6 +143,7 @@ class RobotController:
                 self.present_q = HOME_Q.copy()
                 self._prev_measured_q = HOME_Q.copy()
                 self._meas_vel_deg_s = np.zeros(6, dtype=np.float64)
+                self._smooth_vel_deg_s = np.zeros(6, dtype=np.float64)
                 self.target_q = HOME_Q.copy()
                 self.cmd_q = HOME_Q.copy()
                 self.trim_q = np.zeros(6, dtype=np.float64)
@@ -178,6 +180,7 @@ class RobotController:
             self.present_q = q.copy()
             self._prev_measured_q = q.copy()
             self._meas_vel_deg_s = np.zeros(6, dtype=np.float64)
+            self._smooth_vel_deg_s = np.zeros(6, dtype=np.float64)
             self.target_q = q.copy()
             self.cmd_q = q.copy()
             self.trim_q = np.zeros(6, dtype=np.float64)
@@ -487,6 +490,7 @@ class RobotController:
                 self.present_q = cur.copy()
                 self._prev_measured_q = cur.copy()
                 self._meas_vel_deg_s = np.zeros(6, dtype=np.float64)
+                self._smooth_vel_deg_s = np.zeros(6, dtype=np.float64)
                 self.target_q = tgt.copy()
                 self.cmd_q = cmd_q.copy()
                 self.trim_q = trim_q.copy()
@@ -514,7 +518,10 @@ class RobotController:
                         self.target_q[:5] = cmd_q[:5].copy()
                     self._vel_ramp = next_ramp
                     self._prev_measured_q = self.present_q.copy()
-                    self._meas_vel_deg_s = np.abs(new_q - self.present_q) / max(dt, 1e-3)
+                    signed_v = (new_q - self.present_q) / max(dt, 1e-3)
+                    self._meas_vel_deg_s = np.abs(signed_v)
+                    alpha_v = min(1.0, dt / 0.08)
+                    self._smooth_vel_deg_s = (1.0 - alpha_v) * self._smooth_vel_deg_s + alpha_v * signed_v
                     self.present_q = new_q
                     if self.status_msg in ("HOMING", "PARKING") and np.max(np.abs(tgt[:5] - new_q[:5])) < 1.0:
                         self.status_msg = "SIM READY"
@@ -523,7 +530,9 @@ class RobotController:
         # Single hardware sync_read per tick
         pos = self._robot.bus.sync_read("Present_Position", num_retry=2)
         measured = np.array([float(pos[j]) for j in ALL_JOINTS], dtype=np.float64)
-        meas_vel = np.abs(measured - prev_meas) / max(dt, 1e-3)
+        signed_vel = (measured - prev_meas) / max(dt, 1e-3)
+        meas_vel = np.abs(signed_vel)
+        alpha_v = min(1.0, dt / 0.08)
 
         if torque:
             cmd_q, cmd_ee, next_ramp, reconciled = self._advance_setpoint(
@@ -566,6 +575,7 @@ class RobotController:
                 if self._cmd_epoch != epoch:
                     self._prev_measured_q = self.present_q.copy()
                     self._meas_vel_deg_s = meas_vel
+                    self._smooth_vel_deg_s = (1.0 - alpha_v) * self._smooth_vel_deg_s + alpha_v * signed_vel
                     self.present_q = measured
                     return
                 last_written = self._last_written_goal_q
@@ -584,12 +594,14 @@ class RobotController:
                 if self._cmd_epoch != epoch:
                     self._prev_measured_q = self.present_q.copy()
                     self._meas_vel_deg_s = meas_vel
+                    self._smooth_vel_deg_s = (1.0 - alpha_v) * self._smooth_vel_deg_s + alpha_v * signed_vel
                     self.present_q = measured
                     return
                 if should_write:
                     self._last_written_goal_q = goal.copy()
                 self._prev_measured_q = self.present_q.copy()
                 self._meas_vel_deg_s = meas_vel
+                self._smooth_vel_deg_s = (1.0 - alpha_v) * self._smooth_vel_deg_s + alpha_v * signed_vel
                 self.present_q = measured
                 self.cmd_q = cmd_q
                 self.cmd_ee = cmd_ee
@@ -604,6 +616,7 @@ class RobotController:
             with self._lock:
                 self._prev_measured_q = self.present_q.copy()
                 self._meas_vel_deg_s = meas_vel
+                self._smooth_vel_deg_s = (1.0 - alpha_v) * self._smooth_vel_deg_s + alpha_v * signed_vel
                 self.present_q = measured
                 self.target_q = measured.copy()
                 self.cmd_q = measured.copy()
@@ -999,6 +1012,7 @@ class RobotController:
             self.cmd_ee = ee.copy()
             self.target_ee = ee.copy()
             self._vel_ramp = 0.0
+            self._smooth_vel_deg_s = np.zeros(6, dtype=np.float64)
             self._last_written_goal_q = None
             self._cmd_epoch += 1
             self.status_msg = "STOPPED"
@@ -1016,6 +1030,7 @@ class RobotController:
             self.cmd_ee = ee.copy()
             self.target_ee = ee.copy()
             self._vel_ramp = 0.0
+            self._smooth_vel_deg_s = np.zeros(6, dtype=np.float64)
             self._last_written_goal_q = None
             self._cmd_epoch += 1
         self._wake_event.set()
@@ -1080,7 +1095,14 @@ class RobotController:
                 self.present_q + MAX_LEAD_DEG,
             )
             push_mm = (cur_ee["z"] - self.kin.ee_state(goal_q[:5])["z"]) * 1000.0
-            moving = bool(self.torque_enabled and (max_err_deg > 1.8 or tip_err_mm > 3.5 or grip_err > 3.0))
+            arm_cmd_rem = float(np.max(np.abs(self.target_q[:5] - self.cmd_q[:5])))
+            grip_cmd_rem = abs(float(self.target_q[5] - self.cmd_q[5]))
+            arm_vel = float(np.max(np.abs(self._smooth_vel_deg_s[:5])))
+            grip_vel = abs(float(self._smooth_vel_deg_s[5]))
+            moving = bool(
+                self.torque_enabled
+                and (arm_cmd_rem > 0.35 or grip_cmd_rem > 1.5 or arm_vel > 3.5 or grip_vel > 10.0)
+            )
             return {
                 "connected": self.connected,
                 "mock": self.cfg.mock,

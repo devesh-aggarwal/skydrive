@@ -327,6 +327,19 @@ def test_no_stick_slip_jitter_and_macbook_cam_filter() -> None:
     assert np.allclose(rc.trim_q, 0.0, atol=1e-6), f"trim_q wound up inside stiction deadband: {rc.trim_q}"
     assert write_count <= 2, f"Redundant settled Goal_Position writes caused jitter: {write_count} writes"
 
+    # Also verify MOVING/SETTLED: stationary arm with 0.9 deg stiction (~5.5mm tip err),
+    # +-0.1 deg encoder jitter, and 13% gripper squeeze error must report SETTLED (moving=False).
+    rc.target_q[5] = 5.0
+    rc.cmd_q[5] = 5.0
+    for i in range(40):
+        jitter = 0.1 if (i % 2 == 0) else -0.1
+        bus.q = q_hold.copy()
+        bus.q[1] += jitter
+        bus.q[5] = 18.0  # pen held between jaws (13% grip err)
+        rc._tick(0.0125)
+    st = rc.get_state()
+    assert st["moving"] is False, f"Stationary arm with stiction/micro-jitter stuck in MOVING: {st}"
+
 
 if __name__ == "__main__":
     test_pen_descent_reaches_below_zero_and_triggers_contact()
