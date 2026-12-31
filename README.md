@@ -102,6 +102,9 @@ python -m skydrive --mock
 --http-port 8420                     Local web UI port
 --mock                               Simulate robot & cameras
 --no-cameras                         Connect robot without opening cameras
+--no-browser                         Do not automatically open the browser on startup
+--keep-alive                         Keep server running after the browser tab is closed
+--no-park                            Skip graceful park motion before torque-off on exit
 ```
 
 ---
@@ -124,6 +127,7 @@ Every control works via **keyboard tap/hold** or **clicking/holding the on-scree
 | `1` / `2` / `3` | Step size: **FINE** (5 mm) / **MED** (15 mm) / **COARSE** (35 mm) | 2.5째 / 7째 / 15째 |
 | `M` | Toggle `IK` / `JOINT` mode | Toggle `IK` / `JOINT` mode |
 | `H` | Smooth move to neutral **HOME** hover pose | Same |
+| `P` | Smooth move to compact resting **PARK** pose | Same |
 | `X` | **STOP** (freeze target at current position) | Same |
 
 Use the **ROT** button above either camera feed to rotate mounted cameras in 90째 steps, and **XY 0째** above the overhead feed to align `W/A/S/D` with the overhead image orientation.
@@ -134,4 +138,4 @@ Use the **ROT** button above either camera feed to rotate mounted cameras in 90�
 
 - **Why Cartesian IK is the default**: OpenAI Skydive watches a live video stream of your desktop and issues mouse/keyboard actions. On a 6-axis arm, translating straight toward an object in joint space requires coupled nonlinear coordination across `shoulder_lift`, `elbow_flex`, and `wrist_flex`. Our pure-NumPy Damped Least Squares IK solver (`skydrive/kinematics.py`, ~0.3 ms/solve against `so101_new_calib.urdf`) decouples the 5-DOF arm into `(X, Y, Z)` translation + constant gripper `pitch` (4 DOFs) plus independent `wrist_roll` (5th DOF) and `gripper` (6th DOF).
 - **Why discrete steps + step presets matter**: Continuous key-holding is sensitive to VLM loop latency; discrete steps with `1 FINE / 2 MED / 3 COARSE` let Skydive approach fast in Coarse mode and align precisely in Fine mode.
-- **Safety**: Per-tick velocity capping (`max_deg_per_tick`), workspace radius & minimum-Z floor clamping (`--z-min`), LeRobot `max_relative_target`, and instant `STOP [X]` / `TORQUE` toggle.
+- **Safety**: 50 Hz synchronized Cartesian trajectory interpolation, per-joint lead-lag & physical contact guard, optional calibrated Z floor (`--z-min`), graceful park + torque ramp-down on exit, and instant `STOP [X]` / `TORQUE` toggle.

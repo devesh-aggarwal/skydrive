@@ -4,13 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SKYDRIVE</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=__RUN_ID__" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-left">
       <span class="brand">SKYDRIVE</span>
       <span id="conn-badge" class="badge badge-off">OFFLINE</span>
+      <span id="motion-badge" class="badge badge-idle">IDLE</span>
       <span id="status-msg" class="status-text">INIT</span>
     </div>
 
@@ -29,16 +30,21 @@
 
     <div class="topbar-right">
       <button id="btn-home" class="action-btn">HOME <kbd>H</kbd></button>
+      <button id="btn-park" class="action-btn">PARK <kbd>P</kbd></button>
       <button id="btn-stop" class="action-btn action-warn">STOP <kbd>X</kbd></button>
       <button id="btn-torque" class="action-btn action-on">TORQUE: ON</button>
+      <button id="btn-quit" class="action-btn action-off" title="Park arm and shut down Skydrive">QUIT</button>
     </div>
   </header>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <main class="cameras">
     <section class="cam-panel">
       <div class="cam-bar">
         <span class="cam-title">OVERHEAD</span>
         <div class="cam-tools">
+          <button id="btn-z-floor" class="mini-btn" title="Toggle optional Z floor at current height">FLOOR: OFF</button>
           <button id="btn-xy-yaw" class="mini-btn" title="Rotate WASD plane to match overhead view">XY 0&deg;</button>
           <button class="mini-btn" data-rotate="fixed" title="Rotate image 90 deg">ROT</button>
         </div>
@@ -181,6 +187,7 @@
     </aside>
   </footer>
 
-  <script src="/static/app.js"></script>
+  <script>window.__SKYDRIVE_RUN_ID__ = "__RUN_ID__";</script>
+  <script src="/static/app.js?v=__RUN_ID__"></script>
 </body>
 </html>

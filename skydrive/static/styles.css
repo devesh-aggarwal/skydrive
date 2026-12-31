@@ -65,6 +65,9 @@ body {
 .badge-live { color: var(--ok); border-color: #1e4d2b; }
 .badge-sim  { color: var(--accent); border-color: #1d4b63; }
 .badge-off  { color: var(--danger); border-color: #5c2020; }
+.badge-idle { color: var(--muted); border-color: var(--border); }
+.badge-moving { color: var(--warn); border-color: #5a4014; }
+.badge-settled { color: var(--ok); border-color: #1e4d2b; }
 
 .status-text {
   color: var(--muted);
@@ -107,6 +110,29 @@ body {
 .action-warn { color: var(--warn); }
 .action-on { color: var(--ok); border-color: #1e4d2b; }
 .action-off { color: var(--danger); border-color: #5c2020; }
+.action-btn.pressed {
+  background: #2b3f54;
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.toast {
+  position: fixed;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 100;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  background: rgba(18, 22, 28, 0.94);
+  border: 1px solid var(--accent);
+  color: #fff;
+  pointer-events: none;
+}
+.toast-warn { border-color: var(--warn); color: var(--warn); }
+.toast-danger { border-color: var(--danger); color: var(--danger); }
 
 kbd {
   display: inline-block;

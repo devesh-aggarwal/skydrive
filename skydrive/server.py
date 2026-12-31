@@ -1,30 +1,110 @@
-"""Starlette web server providing dual MJPEG camera streams and WebSocket robot control."""
+"""Starlette web server providing event-driven dual MJPEG streams and WebSocket robot control."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import math
+import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from starlette.applications import Starlette
-from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .cameras import CameraManager
 from .robot import RobotController
+from .session_log import SessionLogger
+from .settings import save_settings
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+ALLOWED_ORIGIN_HOSTS = {"localhost", "127.0.0.1", "::1"}
+NO_CACHE_HEADERS = {"Cache-Control": "no-store, no-cache, must-revalidate"}
 
 
-def create_app(robot: RobotController, cameras: CameraManager) -> Starlette:
+class NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope) -> Response:
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        return resp
+
+
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
+
+
+def _is_origin_allowed(origin: str | None) -> bool:
+    if not origin:
+        return True
+    try:
+        host = (urlparse(origin).hostname or "").lower()
+    except Exception:
+        return False
+    return host in ALLOWED_ORIGIN_HOSTS
+
+
+def create_app(
+    robot: RobotController,
+    cameras: CameraManager,
+    *,
+    auto_close: bool = True,
+    close_grace_s: float = 1.5,
+    on_browser_close: Callable[[], None] | None = None,
+    session_logger: SessionLogger | None = None,
+) -> Starlette:
+    run_id = uuid.uuid4().hex[:10]
+    shutdown_event = asyncio.Event()
+    ui_clients: set[WebSocket] = set()
+    ui_ever_connected = False
+    close_timer_task: asyncio.Task[None] | None = None
+
+    def _trigger_shutdown(reason: str) -> None:
+        if shutdown_event.is_set():
+            return
+        print(f"\n  {reason} — parking arm and shutting down...", flush=True)
+        logger.info("%s — parking arm and shutting down...", reason)
+        shutdown_event.set()
+        if on_browser_close is not None:
+            on_browser_close()
+
+    def _cancel_close_timer() -> None:
+        nonlocal close_timer_task
+        if close_timer_task is not None and not close_timer_task.done():
+            close_timer_task.cancel()
+        close_timer_task = None
+
+    def _schedule_auto_close(grace_s: float | None = None) -> None:
+        nonlocal close_timer_task
+        if not auto_close or not ui_ever_connected or ui_clients or shutdown_event.is_set():
+            return
+        _cancel_close_timer()
+        delay = close_grace_s if grace_s is None else grace_s
+
+        async def _delayed_shutdown() -> None:
+            try:
+                await asyncio.sleep(delay)
+                if not ui_clients and not shutdown_event.is_set():
+                    _trigger_shutdown("Browser closed")
+            except asyncio.CancelledError:
+                pass
+
+        close_timer_task = asyncio.create_task(_delayed_shutdown())
+
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        shutdown_event.clear()
         cameras.start()
         try:
             robot.connect()
@@ -34,16 +114,29 @@ def create_app(robot: RobotController, cameras: CameraManager) -> Starlette:
         try:
             yield
         finally:
-            robot.disconnect()
+            shutdown_event.set()
+            _cancel_close_timer()
             cameras.stop()
+            await asyncio.to_thread(robot.disconnect)
+            print("  Skydrive stopped.\n", flush=True)
 
     async def index(_request) -> Response:
-        return FileResponse(STATIC_DIR / "index.html")
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        html = html.replace("__RUN_ID__", run_id)
+        return HTMLResponse(html, headers=NO_CACHE_HEADERS)
 
     async def api_state(_request) -> JSONResponse:
         state = robot.get_state()
         state["cameras"] = cameras.status()
-        return JSONResponse(state)
+        state["run_id"] = run_id
+        return JSONResponse(state, headers=NO_CACHE_HEADERS)
+
+    async def api_closing(request) -> Response:
+        # Sent via navigator.sendBeacon on pagehide so tab-close triggers promptly
+        if request.query_params.get("run_id") == run_id and auto_close:
+            robot.stop_motion()
+            _schedule_auto_close(grace_s=close_grace_s)
+        return Response(status_code=204)
 
     async def mjpeg_stream(request) -> Response:
         cam_name = request.path_params["cam_name"]
@@ -51,10 +144,15 @@ def create_app(robot: RobotController, cameras: CameraManager) -> Starlette:
             return Response("Camera not found", status_code=404)
 
         async def generator():
-            while True:
+            last_seq = 0
+            while not shutdown_event.is_set():
                 if await request.is_disconnected():
                     break
-                frame = cameras.get_jpeg(cam_name)
+                frame, last_seq = await asyncio.to_thread(
+                    cameras.wait_next_frame, cam_name, last_seq, 0.4
+                )
+                if shutdown_event.is_set():
+                    break
                 if frame:
                     yield (
                         b"--frame\r\n"
@@ -63,79 +161,160 @@ def create_app(robot: RobotController, cameras: CameraManager) -> Starlette:
                         + frame
                         + b"\r\n"
                     )
-                await asyncio.sleep(1.0 / 25.0)
 
         return StreamingResponse(
             generator(),
             media_type="multipart/x-mixed-replace; boundary=frame",
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            headers=NO_CACHE_HEADERS,
         )
 
     def _handle_command(msg: dict[str, Any]) -> None:
         cmd = msg.get("cmd")
+        pre_state = robot.get_state() if session_logger is not None else None
         if cmd == "ik_step":
             robot.apply_ik_step(
-                dx=float(msg.get("dx", 0.0)),
-                dy=float(msg.get("dy", 0.0)),
-                dz=float(msg.get("dz", 0.0)),
-                dpitch=float(msg.get("dpitch", 0.0)),
-                droll=float(msg.get("droll", 0.0)),
-                dgrip=float(msg.get("dgrip", 0.0)),
-                label=str(msg.get("label", "")),
+                dx=_finite_float(msg.get("dx", 0.0)),
+                dy=_finite_float(msg.get("dy", 0.0)),
+                dz=_finite_float(msg.get("dz", 0.0)),
+                dpitch=_finite_float(msg.get("dpitch", 0.0)),
+                droll=_finite_float(msg.get("droll", 0.0)),
+                dgrip=_finite_float(msg.get("dgrip", 0.0)),
+                label=str(msg.get("label", ""))[:40],
             )
         elif cmd == "joint_step":
             robot.apply_joint_step(
                 joint=str(msg.get("joint", "")),
-                direction=float(msg.get("dir", 0.0)),
-                label=str(msg.get("label", "")),
+                direction=_finite_float(msg.get("dir", 0.0)),
+                label=str(msg.get("label", ""))[:40],
             )
         elif cmd == "set_gripper":
-            robot.set_gripper(float(msg.get("value", 50.0)), label=str(msg.get("label", "")))
+            robot.set_gripper(_finite_float(msg.get("value", 50.0), 50.0), label=str(msg.get("label", ""))[:40])
         elif cmd == "home":
             robot.go_home()
+        elif cmd == "park":
+            robot.park()
         elif cmd == "stop":
             robot.stop_motion()
+        elif cmd == "release_hold":
+            robot.release_hold()
+        elif cmd == "quit":
+            robot.stop_motion()
+            _trigger_shutdown("Quit requested")
         elif cmd == "set_torque":
-            robot.set_torque(bool(msg.get("enabled", True)))
+            val = msg.get("enabled", True)
+            if isinstance(val, bool):
+                robot.set_torque(val)
         elif cmd == "set_mode":
             robot.set_mode(str(msg.get("mode", "ik")))
         elif cmd == "set_step_level":
             robot.set_step_level(str(msg.get("level", "med")))
         elif cmd == "rotate_cam":
-            cameras.rotate(str(msg.get("cam", "")))
+            cam = str(msg.get("cam", ""))
+            deg = cameras.rotate(cam)
+            if cam in cameras.workers:
+                save_settings({f"cam_rot_{cam}": deg})
         elif cmd == "set_xy_yaw":
-            robot.set_xy_yaw(float(msg.get("yaw_deg", 0.0)))
+            yaw = _finite_float(msg.get("yaw_deg", 0.0)) % 360.0
+            robot.set_xy_yaw(yaw)
+            save_settings({"xy_yaw_deg": yaw})
+        elif cmd == "set_z_floor":
+            raw_z = msg.get("z_min_m")
+            if raw_z == "here":
+                val = robot.set_z_floor_here()
+            elif raw_z is None:
+                val = robot.set_z_floor(None)
+            else:
+                val = robot.set_z_floor(_finite_float(raw_z))
+            save_settings({"z_min_m": val})
+
+        if session_logger is not None and pre_state is not None:
+            post_state = robot.get_state()
+            moved = any(
+                abs(post_state["target_ee"][k] - pre_state["target_ee"][k]) > 0.2
+                for k in ("x_mm", "y_mm", "z_mm", "pitch_deg", "roll_deg", "grip_pct")
+            )
+            session_logger.log_event(
+                "cmd",
+                {
+                    "msg": msg,
+                    "mode": post_state["mode"],
+                    "step": post_state["step_level"],
+                    "xy_yaw": post_state["xy_yaw_deg"],
+                    "z_min_mm": post_state["z_min_mm"],
+                    "status": post_state["status"],
+                    "moved": moved,
+                    "pre_ee": pre_state["ee"],
+                    "pre_tgt": pre_state["target_ee"],
+                    "post_tgt": post_state["target_ee"],
+                    "pre_q": pre_state["joints"],
+                    "post_tgt_q": post_state["target_joints"],
+                    "cmd_q": post_state["cmd_joints"],
+                    "trim_q": post_state["trim_joints"],
+                    "max_err_deg": post_state["max_err_deg"],
+                },
+            )
 
     async def ws_endpoint(websocket: WebSocket) -> None:
+        nonlocal ui_ever_connected
+        if not _is_origin_allowed(websocket.headers.get("origin")):
+            await websocket.close(code=1008)
+            return
+
         await websocket.accept()
+        is_ui_client = False
+        push_now = asyncio.Event()
 
         async def sender() -> None:
-            while True:
+            while not shutdown_event.is_set():
                 state = robot.get_state()
                 state["cameras"] = cameras.status()
+                state["run_id"] = run_id
                 await websocket.send_text(json.dumps(state))
-                await asyncio.sleep(1.0 / 15.0)
+                push_now.clear()
+                try:
+                    await asyncio.wait_for(push_now.wait(), timeout=1.0 / 25.0)
+                except asyncio.TimeoutError:
+                    pass
 
         send_task = asyncio.create_task(sender())
         try:
-            while True:
+            while not shutdown_event.is_set():
                 raw = await websocket.receive_text()
                 try:
                     msg = json.loads(raw)
-                    if isinstance(msg, dict):
-                        _handle_command(msg)
+                    if not isinstance(msg, dict):
+                        continue
+                    if msg.get("cmd") == "hello" and msg.get("ui") is True:
+                        client_run = msg.get("run_id")
+                        if client_run is not None and client_run != run_id:
+                            await websocket.close(code=4001)
+                            return
+                        if not is_ui_client:
+                            is_ui_client = True
+                            ui_clients.add(websocket)
+                            ui_ever_connected = True
+                            _cancel_close_timer()
+                        continue
+                    _handle_command(msg)
+                    push_now.set()
                 except Exception as exc:
                     logger.warning("Bad WS command %r: %s", raw, exc)
         except WebSocketDisconnect:
             pass
         finally:
             send_task.cancel()
+            if is_ui_client:
+                ui_clients.discard(websocket)
+                if not ui_clients and not shutdown_event.is_set():
+                    robot.stop_motion()
+                    _schedule_auto_close()
 
     routes = [
         Route("/", index),
         Route("/api/state", api_state),
+        Route("/api/closing", api_closing, methods=["POST"]),
         Route("/stream/{cam_name}", mjpeg_stream),
         WebSocketRoute("/ws", ws_endpoint),
-        Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
+        Mount("/static", app=NoCacheStaticFiles(directory=str(STATIC_DIR)), name="static"),
     ]
     return Starlette(routes=routes, lifespan=lifespan)

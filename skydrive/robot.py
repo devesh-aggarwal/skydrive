@@ -1,4 +1,4 @@
-"""Robot controller wrapping LeRobot SO101Follower with IK + Joint teleop and safety limits."""
+"""Robot controller wrapping LeRobot SO101Follower with 50 Hz Cartesian IK + Joint teleop."""
 
 from __future__ import annotations
 
@@ -18,11 +18,41 @@ logger = logging.getLogger(__name__)
 # Safe neutral hovering pose above the workspace (deg for joints 0..4, 0..100 for gripper)
 HOME_Q = np.array([0.0, -30.0, 30.0, 60.0, 0.0, 50.0], dtype=np.float64)
 
+# Compact, low-center-of-gravity folded rest pose for graceful park before torque-off.
+# Gripper value is ignored on park (current gripper command is preserved).
+PARK_Q = np.array([0.0, -90.0, 90.0, 50.0, 0.0, 50.0], dtype=np.float64)
+
 STEP_PRESETS: dict[str, dict[str, float]] = {
-    "fine": {"xyz_m": 0.005, "pitch_deg": 3.0, "roll_deg": 5.0, "grip": 5.0, "joint_deg": 2.5},
-    "med": {"xyz_m": 0.015, "pitch_deg": 8.0, "roll_deg": 15.0, "grip": 12.0, "joint_deg": 7.0},
-    "coarse": {"xyz_m": 0.035, "pitch_deg": 16.0, "roll_deg": 30.0, "grip": 25.0, "joint_deg": 15.0},
+    "fine": {"xyz_m": 0.003, "pitch_deg": 2.0, "roll_deg": 3.5, "grip": 3.0, "joint_deg": 1.5},
+    "med": {"xyz_m": 0.009, "pitch_deg": 5.0, "roll_deg": 10.0, "grip": 8.0, "joint_deg": 4.5},
+    "coarse": {"xyz_m": 0.022, "pitch_deg": 12.0, "roll_deg": 22.0, "grip": 18.0, "joint_deg": 11.0},
 }
+
+# Max allowed lead of commanded setpoint ahead of measured position (deg).
+# Must be large enough for P=16 servos to overcome gravity on shoulder_lift/elbow_flex,
+# while still bounding impact energy if the arm hits an obstacle.
+MAX_LEAD_DEG = np.array([14.0, 16.0, 14.0, 12.0, 12.0, 22.0], dtype=np.float64)
+
+# Max clamped gravity-droop integral trim (deg) per joint.
+MAX_TRIM_DEG = np.array([3.0, 8.0, 6.0, 4.0, 2.0, 0.0], dtype=np.float64)
+
+# Keep elbow_flex above straight-arm flip singularity (~-76 deg in so101_new_calib.urdf)
+# during Cartesian IK so the arm never flips branches and stalls.
+ELBOW_MIN_CARTESIAN_DEG = -76.0
+
+
+def _sync_slew(cmd_q: np.ndarray, tgt_q: np.ndarray, max_step: np.ndarray) -> np.ndarray:
+    """Proportionally slew all 5 arm joints so they start and finish together (no mid-move dip)."""
+    d = tgt_q - cmd_q
+    ratios = np.abs(d[:5]) / np.maximum(max_step[:5], 1e-6)
+    max_ratio = float(np.max(ratios))
+    out = cmd_q.copy()
+    if max_ratio > 1.0:
+        out[:5] += d[:5] / max_ratio
+    else:
+        out[:5] = tgt_q[:5]
+    out[5] += float(np.clip(d[5], -max_step[5], max_step[5]))
+    return out
 
 
 @dataclass
@@ -30,12 +60,16 @@ class RobotConfig:
     port: str = "/dev/cu.usbmodem5CE51163111"
     robot_id: str = "my_awesome_follower_arm"
     mock: bool = False
-    z_min_m: float = 0.015
-    r_min_m: float = 0.075
-    r_max_m: float = 0.385
-    max_deg_per_tick: float = 4.0
-    control_hz: float = 30.0
+    z_min_m: float | None = None  # None = no digital floor (rely on physical contact guard + optional UI calibration)
+    r_min_m: float = 0.025  # Tiny center-column singularity guard only; URDF joint limits define outer reach
+    max_deg_per_sec: float = 110.0
+    max_lin_m_per_sec: float = 0.22
+    max_pitch_deg_per_sec: float = 85.0
+    max_roll_deg_per_sec: float = 130.0
+    park_deg_per_sec: float = 35.0
+    control_hz: float = 80.0
     xy_yaw_deg: float = 0.0
+    park_on_exit: bool = True
 
 
 @dataclass
@@ -46,30 +80,66 @@ class RobotController:
     def __post_init__(self) -> None:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._robot: Any = None
+        self._disconnect_lock = threading.Lock()
 
         self.connected: bool = False
         self.torque_enabled: bool = True
         self.mode: str = "ik"  # "ik" | "joint"
         self.step_level: str = "med"  # "fine" | "med" | "coarse"
         self.xy_yaw_deg: float = float(self.cfg.xy_yaw_deg)
+        self.z_min_m: float | None = self.cfg.z_min_m
         self.status_msg: str = "INIT"
 
         self.present_q: np.ndarray = HOME_Q.copy()
+        self._prev_measured_q: np.ndarray = HOME_Q.copy()
+        self._meas_vel_deg_s: np.ndarray = np.zeros(6, dtype=np.float64)
         self.target_q: np.ndarray = HOME_Q.copy()
+        self.cmd_q: np.ndarray = HOME_Q.copy()
+        self.trim_q: np.ndarray = np.zeros(6, dtype=np.float64)
+        self.cmd_ee: dict[str, float] = self.kin.ee_state(HOME_Q[:5])
         self.target_ee: dict[str, float] = self.kin.ee_state(HOME_Q[:5])
+        self._interp_space: str = "joint"  # "cartesian" | "joint"
+        self._vel_ramp: float = 0.0
+        self._cmd_epoch: int = 0
         self.last_action: str = ""
         self.last_action_ts: float = 0.0
 
+        self._pending_torque: bool | None = None
+        self._shutting_down: bool = False
+        self._parking: bool = False
+        self._slew_rate_deg_s: float = float(self.cfg.max_deg_per_sec)
+        self._faulted: bool = False
+        self._consec_errors: int = 0
+        self._last_tick_ms: float = 0.0
+        self._actual_hz: float = 0.0
+        self._last_loop_ts: float = 0.0
+
     def connect(self) -> None:
+        self._shutting_down = False
+        self._parking = False
+        self._faulted = False
+        self._consec_errors = 0
+        self._slew_rate_deg_s = float(self.cfg.max_deg_per_sec)
+        self._vel_ramp = 0.0
+
         if self.cfg.mock:
             with self._lock:
                 self.connected = True
                 self.torque_enabled = True
                 self.present_q = HOME_Q.copy()
+                self._prev_measured_q = HOME_Q.copy()
+                self._meas_vel_deg_s = np.zeros(6, dtype=np.float64)
                 self.target_q = HOME_Q.copy()
-                self.target_ee = self.kin.ee_state(self.present_q[:5])
+                self.cmd_q = HOME_Q.copy()
+                self.trim_q = np.zeros(6, dtype=np.float64)
+                ee = self.kin.ee_state(self.present_q[:5])
+                self.cmd_ee = ee.copy()
+                self.target_ee = ee.copy()
+                self._interp_space = "joint"
+                self._cmd_epoch += 1
                 self.status_msg = "SIM READY"
             self._start_loop()
             return
@@ -81,99 +151,465 @@ class RobotController:
             id=self.cfg.robot_id,
             use_degrees=True,
             disable_torque_on_disconnect=True,
-            max_relative_target=15.0,
+            max_relative_target=None,  # Enforced directly via MAX_LEAD_DEG in _tick()
         )
         robot = SO101Follower(r_cfg)
         robot.connect(calibrate=False)
+
         pos = robot.bus.sync_read("Present_Position", num_retry=3)
         q = np.array([float(pos[j]) for j in ALL_JOINTS], dtype=np.float64)
+        self._restore_torque_limits(robot)
+        robot.bus.sync_write("Goal_Position", {j: float(q[i]) for i, j in enumerate(ALL_JOINTS)})
 
         with self._lock:
             self._robot = robot
             self.connected = True
             self.torque_enabled = True
             self.present_q = q.copy()
+            self._prev_measured_q = q.copy()
+            self._meas_vel_deg_s = np.zeros(6, dtype=np.float64)
             self.target_q = q.copy()
-            self.target_ee = self.kin.ee_state(q[:5])
+            self.cmd_q = q.copy()
+            self.trim_q = np.zeros(6, dtype=np.float64)
+            ee = self.kin.ee_state(q[:5])
+            self.cmd_ee = ee.copy()
+            self.target_ee = ee.copy()
+            self._interp_space = "joint"
+            self._cmd_epoch += 1
             self.status_msg = "LIVE"
         self._start_loop()
 
+    @staticmethod
+    def _restore_torque_limits(robot: Any) -> None:
+        try:
+            for motor in ALL_JOINTS:
+                limit = 500 if motor == "gripper" else 1000
+                robot.bus.write("Torque_Limit", motor, limit)
+        except Exception as exc:
+            logger.debug("Could not restore Torque_Limit: %s", exc)
+
     def _start_loop(self) -> None:
         self._stop_event.clear()
+        self._last_loop_ts = time.perf_counter()
         self._thread = threading.Thread(target=self._control_loop, name="skydrive-robot", daemon=True)
         self._thread.start()
 
-    def disconnect(self) -> None:
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
-        if self._robot is not None:
-            try:
-                self._robot.disconnect()
-            except Exception as exc:
-                logger.warning("Error disconnecting robot: %s", exc)
-            self._robot = None
+    def _wait_until_settled(self, goal_q: np.ndarray, tol_deg: float = 4.5, timeout_s: float = 6.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            with self._lock:
+                if not self.connected or not self.torque_enabled or self._faulted:
+                    return False
+                err = float(np.max(np.abs(self.present_q[:5] - goal_q[:5])))
+                cmd_err = float(np.max(np.abs(self.cmd_q[:5] - goal_q[:5])))
+            if err <= tol_deg and cmd_err <= tol_deg:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def _ramp_down_torque(self) -> None:
+        """Gently step down Torque_Limit before disabling torque so the arm settles softly."""
+        if self.cfg.mock or self._robot is None:
+            return
+        try:
+            for level in (650, 400, 220, 120, 50):
+                for motor in ARM_JOINTS:
+                    self._robot.bus.write("Torque_Limit", motor, level)
+                time.sleep(0.14)
+        except Exception as exc:
+            logger.debug("Torque ramp-down skipped: %s", exc)
+
+    def park(self) -> None:
+        """Command a smooth move to the compact resting PARK pose (preserving commanded grip)."""
         with self._lock:
-            self.connected = False
-            self.status_msg = "OFFLINE"
+            if self._shutting_down or self._faulted:
+                return
+            if not self.connected or not self.torque_enabled:
+                self.status_msg = "TORQUE OFF"
+                return
+            park_goal = PARK_Q.copy()
+            park_goal[5] = float(self.target_q[5])  # preserve commanded grip squeeze
+            self._interp_space = "joint"
+            self.target_q = park_goal
+            self.target_ee = self.kin.ee_state(park_goal[:5])
+            self._cmd_epoch += 1
+            self.status_msg = "PARKING"
+            self.last_action = "PARK"
+            self.last_action_ts = time.time()
+
+    def disconnect(self) -> None:
+        """Gracefully park the arm, softly ramp down torque, and disconnect hardware."""
+        with self._disconnect_lock:
+            if not self.connected and self._robot is None and self._thread is None:
+                return
+
+            with self._lock:
+                self._shutting_down = True
+                should_park = (
+                    self.cfg.park_on_exit
+                    and self.connected
+                    and self.torque_enabled
+                    and not self._faulted
+                    and self._thread is not None
+                )
+                cur_q = self.present_q.copy()
+                grip_tgt = float(self.target_q[5])
+
+            if should_park:
+                logger.info("Gracefully parking arm before shutdown...")
+                with self._lock:
+                    self._parking = True
+                    self._interp_space = "joint"
+                    self._slew_rate_deg_s = float(self.cfg.park_deg_per_sec)
+                    self.status_msg = "PARKING"
+
+                cur_ee = self.kin.ee_state(cur_q[:5])
+                if cur_ee["z"] < 0.045 and abs(cur_q[0]) > 15.0:
+                    lift_q = np.array(
+                        [cur_q[0], min(cur_q[1], -45.0), max(cur_q[2], 45.0), 50.0, cur_q[4], grip_tgt],
+                        dtype=np.float64,
+                    )
+                    with self._lock:
+                        self.target_q = lift_q
+                        self.target_ee = self.kin.ee_state(lift_q[:5])
+                        self._cmd_epoch += 1
+                    self._wait_until_settled(lift_q, tol_deg=8.0, timeout_s=2.0)
+
+                park_goal = PARK_Q.copy()
+                park_goal[5] = grip_tgt
+                with self._lock:
+                    self.target_q = park_goal
+                    self.target_ee = self.kin.ee_state(park_goal[:5])
+                    self._cmd_epoch += 1
+
+                settled = self._wait_until_settled(park_goal, tol_deg=5.0, timeout_s=7.0)
+                if not settled:
+                    logger.warning("Park pose did not fully settle within timeout; ramping down gently")
+                else:
+                    logger.info("Arm reached park pose.")
+                    time.sleep(0.2)
+
+            self._stop_event.set()
+            self._wake_event.set()
+            if self._thread is not None:
+                self._thread.join(timeout=2.5)
+                self._thread = None
+
+            if self._robot is not None:
+                if should_park:
+                    self._ramp_down_torque()
+                try:
+                    self._robot.disconnect()
+                except Exception as exc:
+                    logger.warning("Error disconnecting robot: %s", exc)
+                self._robot = None
+
+            with self._lock:
+                self.connected = False
+                self._parking = False
+                self.status_msg = "OFFLINE"
 
     def _control_loop(self) -> None:
-        dt = 1.0 / max(self.cfg.control_hz, 5.0)
+        dt_target = 1.0 / max(self.cfg.control_hz, 5.0)
+        next_deadline = time.perf_counter()
         while not self._stop_event.is_set():
             t0 = time.perf_counter()
+            dt = max(1e-3, min(t0 - self._last_loop_ts, 0.15))
+            self._last_loop_ts = t0
             try:
-                self._tick()
+                self._tick(dt)
+                self._consec_errors = 0
             except Exception as exc:
-                logger.exception("Robot control tick failed: %s", exc)
+                self._consec_errors += 1
+                logger.exception("Robot control tick failed (%d): %s", self._consec_errors, exc)
                 with self._lock:
                     self.status_msg = f"ERR: {exc}"
+                    if self._consec_errors >= 5:
+                        self._faulted = True
+                        self.target_q = self.present_q.copy()
+                        self.cmd_q = self.present_q.copy()
+                        ee = self.kin.ee_state(self.present_q[:5])
+                        self.cmd_ee = ee.copy()
+                        self.target_ee = ee.copy()
+                        self.status_msg = "COMM FAULT"
             elapsed = time.perf_counter() - t0
-            sleep_s = dt - elapsed
-            if sleep_s > 0:
-                time.sleep(sleep_s)
+            with self._lock:
+                self._last_tick_ms = elapsed * 1000.0
+                self._actual_hz = 0.85 * self._actual_hz + 0.15 * (1.0 / max(dt, 1e-3))
 
-    def _tick(self) -> None:
+            next_deadline += dt_target
+            now = time.perf_counter()
+            if next_deadline < now - dt_target:
+                next_deadline = now
+            sleep_s = next_deadline - now
+            if sleep_s > 0:
+                if self._wake_event.wait(timeout=sleep_s):
+                    self._wake_event.clear()
+                    next_deadline = time.perf_counter()
+            else:
+                self._wake_event.clear()
+
+    def _advance_setpoint(
+        self,
+        cmd_q: np.ndarray,
+        cmd_ee: dict[str, float],
+        tgt_q: np.ndarray,
+        tgt_ee: dict[str, float],
+        interp_space: str,
+        max_step: np.ndarray,
+        dt: float,
+        measured: np.ndarray | None,
+    ) -> tuple[np.ndarray, dict[str, float], float, bool]:
+        """Advance cmd_q smoothly along a straight Cartesian line (IK) or synchronized joint path.
+
+        Returns (next_q, next_ee, next_ramp, branch_reconciled).
+        """
+        lag_scale = 1.0
+        if measured is not None:
+            lead_ratios = np.abs(cmd_q[:5] - measured[:5]) / MAX_LEAD_DEG[:5]
+            max_lead_ratio = float(np.max(lead_ratios))
+            if max_lead_ratio > 0.65:
+                lag_scale = max(0.15, 1.0 - (max_lead_ratio - 0.65) / 0.35)
+
+        if interp_space == "cartesian":
+            dx = tgt_ee["x"] - cmd_ee["x"]
+            dy = tgt_ee["y"] - cmd_ee["y"]
+            dz = tgt_ee["z"] - cmd_ee["z"]
+            dp = tgt_ee["pitch_deg"] - cmd_ee["pitch_deg"]
+            dr = tgt_ee["roll_deg"] - cmd_ee["roll_deg"]
+            dist_m = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+            if dist_m < 1e-4 and abs(dp) < 0.05 and abs(dr) < 0.05:
+                # If Cartesian pose is reached but target_q is on a different joint branch (>3 deg),
+                # reconcile target_q to cmd_q instead of pulling toward a conflicting elbow branch!
+                if float(np.max(np.abs(tgt_q[:5] - cmd_q[:5]))) > 3.0:
+                    next_q = cmd_q.copy()
+                    next_q[5] += float(np.clip(tgt_q[5] - cmd_q[5], -max_step[5], max_step[5]))
+                    return next_q, self.kin.ee_state(next_q[:5]), 0.0, True
+                next_q = _sync_slew(cmd_q, tgt_q, max_step * lag_scale)
+                return next_q, self.kin.ee_state(next_q[:5]), 0.0, False
+
+            ramp = min(1.0, max(0.75, self._vel_ramp + dt / 0.04))
+            eff_scale = ramp * lag_scale
+
+            lin_step = max(self.cfg.max_lin_m_per_sec * dt * eff_scale, 1e-5)
+            pitch_step = max(self.cfg.max_pitch_deg_per_sec * dt * eff_scale, 1e-3)
+            roll_step = max(self.cfg.max_roll_deg_per_sec * dt * eff_scale, 1e-3)
+
+            req_ratio = max(dist_m / lin_step, abs(dp) / pitch_step, abs(dr) / roll_step, 1.0)
+            alpha = 1.0 / req_ratio
+
+            next_xyz = np.array(
+                [cmd_ee["x"] + alpha * dx, cmd_ee["y"] + alpha * dy, cmd_ee["z"] + alpha * dz],
+                dtype=np.float64,
+            )
+            next_pitch = cmd_ee["pitch_deg"] + alpha * dp
+            next_roll = cmd_ee["roll_deg"] + alpha * dr
+
+            res = self.kin.solve_ik_detailed(
+                cmd_q[:5],
+                next_xyz,
+                target_pitch_deg=next_pitch,
+                target_roll_deg=next_roll,
+                max_iters=18,
+                accept_pos_m=0.004,
+                accept_pitch_deg=3.0,
+            )
+            if res.converged and res.q_deg[2] >= ELBOW_MIN_CARTESIAN_DEG:
+                cand_q = cmd_q.copy()
+                cand_q[:5] = res.q_deg
+                cand_q[5] = tgt_q[5]
+                next_q = _sync_slew(cmd_q, cand_q, max_step * eff_scale)
+                return next_q, self.kin.ee_state(next_q[:5]), ramp, False
+
+            next_q = _sync_slew(cmd_q, tgt_q, max_step * eff_scale)
+            return next_q, self.kin.ee_state(next_q[:5]), ramp, False
+
+        # Joint / HOME / PARK mode: synchronized proportional joint slew
+        if float(np.max(np.abs(tgt_q[:5] - cmd_q[:5]))) < 0.05:
+            next_q = _sync_slew(cmd_q, tgt_q, max_step * lag_scale)
+            return next_q, self.kin.ee_state(next_q[:5]), 0.0, False
+        ramp = min(1.0, max(0.70, self._vel_ramp + dt / 0.05))
+        next_q = _sync_slew(cmd_q, tgt_q, max_step * ramp * lag_scale)
+        return next_q, self.kin.ee_state(next_q[:5]), ramp, False
+
+    def _tick(self, dt: float) -> None:
         with self._lock:
-            if not self.connected:
+            if not self.connected or self._faulted:
                 return
+            epoch = self._cmd_epoch
+            pending_torque = self._pending_torque
+            self._pending_torque = None
             torque = self.torque_enabled
             tgt = self.target_q.copy()
+            tgt_ee = self.target_ee.copy()
+            cmd_q = self.cmd_q.copy()
+            cmd_ee = self.cmd_ee.copy()
+            trim_q = self.trim_q.copy()
+            interp_space = self._interp_space
+            slew_rate = self._slew_rate_deg_s
             cur = self.present_q.copy()
+            prev_meas = self._prev_measured_q.copy()
+
+        # Apply queued torque transitions exclusively from the control thread
+        if pending_torque is not None:
+            torque = pending_torque
+            if not self.cfg.mock and self._robot is not None:
+                pos = self._robot.bus.sync_read("Present_Position", num_retry=2)
+                measured_now = np.array([float(pos[j]) for j in ALL_JOINTS], dtype=np.float64)
+                if torque:
+                    self._restore_torque_limits(self._robot)
+                    self._robot.bus.sync_write(
+                        "Goal_Position", {j: float(measured_now[i]) for i, j in enumerate(ALL_JOINTS)}
+                    )
+                    self._robot.bus.enable_torque()
+                else:
+                    self._ramp_down_torque()
+                    self._robot.bus.disable_torque()
+                cur = measured_now
+            cmd_q = cur.copy()
+            tgt = cur.copy()
+            trim_q = np.zeros(6, dtype=np.float64)
+            ee = self.kin.ee_state(cur[:5])
+            with self._lock:
+                self.torque_enabled = torque
+                self.present_q = cur.copy()
+                self._prev_measured_q = cur.copy()
+                self._meas_vel_deg_s = np.zeros(6, dtype=np.float64)
+                self.target_q = tgt.copy()
+                self.cmd_q = cmd_q.copy()
+                self.trim_q = trim_q.copy()
+                self.cmd_ee = ee.copy()
+                self.target_ee = ee.copy()
+                self._vel_ramp = 0.0
+                self.status_msg = "LIVE" if torque else "TORQUE OFF"
+            return
+
+        max_step = np.array([slew_rate * dt] * 5 + [max(160.0, slew_rate * 2.5) * dt], dtype=np.float64)
 
         if self.cfg.mock:
             if torque:
-                diff = tgt - cur
-                step = np.clip(diff, -self.cfg.max_deg_per_tick, self.cfg.max_deg_per_tick)
-                new_q = cur + step
+                cmd_q, cmd_ee, next_ramp, reconciled = self._advance_setpoint(
+                    cmd_q, cmd_ee, tgt, tgt_ee, interp_space, max_step, dt, None
+                )
+                new_q = cmd_q.copy()
                 with self._lock:
+                    if self._cmd_epoch != epoch:
+                        return
+                    self.cmd_q = cmd_q
+                    self.cmd_ee = cmd_ee
+                    if reconciled:
+                        self.target_q[:5] = cmd_q[:5].copy()
+                    self._vel_ramp = next_ramp
+                    self._prev_measured_q = self.present_q.copy()
+                    self._meas_vel_deg_s = np.abs(new_q - self.present_q) / max(dt, 1e-3)
                     self.present_q = new_q
+                    if self.status_msg in ("HOMING", "PARKING") and np.max(np.abs(tgt[:5] - new_q[:5])) < 1.0:
+                        self.status_msg = "SIM READY"
             return
 
-        # Real hardware read
+        # Single hardware sync_read per tick
         pos = self._robot.bus.sync_read("Present_Position", num_retry=2)
         measured = np.array([float(pos[j]) for j in ALL_JOINTS], dtype=np.float64)
+        meas_vel = np.abs(measured - prev_meas) / max(dt, 1e-3)
 
         if torque:
-            # Smoothly approach target_q with per-tick velocity cap
-            diff = tgt - measured
-            max_step = np.array([self.cfg.max_deg_per_tick] * 5 + [8.0], dtype=np.float64)
-            cmd = measured + np.clip(diff, -max_step, max_step)
-            action = {f"{j}.pos": float(cmd[i]) for i, j in enumerate(ALL_JOINTS)}
-            self._robot.send_action(action)
+            cmd_q, cmd_ee, next_ramp, reconciled = self._advance_setpoint(
+                cmd_q, cmd_ee, tgt, tgt_ee, interp_space, max_step, dt, measured
+            )
+            # Hard per-joint lead safety clamp, then immediately resync cmd_ee so cache matches cmd_q
+            clipped_q = np.clip(cmd_q, measured - MAX_LEAD_DEG, measured + MAX_LEAD_DEG)
+            if not np.allclose(clipped_q[:5], cmd_q[:5]):
+                cmd_q = clipped_q
+                cmd_ee = self.kin.ee_state(cmd_q[:5])
+
+            # Physical contact guard: if arm is stationary and target Z is >12mm below measured Z,
+            # do not wind up downward trim into the table.
+            meas_ee = self.kin.ee_state(measured[:5])
+            pressing_down = (
+                float(np.max(meas_vel[:5])) < 6.0
+                and (meas_ee["z"] - tgt_ee["z"]) > 0.012
+            )
+
+            # Hold integral gravity trim frozen during motion; integrate when settled & low velocity.
+            err_from_cmd = cmd_q - measured
+            at_target = (np.abs(tgt - cmd_q) < 1.0) & (meas_vel < 12.0)
+            trim_rate = np.where(at_target, 0.85 * err_from_cmd * dt, 0.0)
+            if pressing_down:
+                # Don't add more downward push into the table (positive shoulder_lift/elbow_flex/wrist_flex)
+                trim_rate[1:4] = np.minimum(trim_rate[1:4], 0.0)
+            trim_q = np.clip(trim_q + trim_rate, -MAX_TRIM_DEG, MAX_TRIM_DEG)
+
+            goal = cmd_q + trim_q
+            goal = np.clip(goal, measured - MAX_LEAD_DEG, measured + MAX_LEAD_DEG)
+            goal[:5] = self.kin.clamp_joints(goal[:5])
+            goal[5] = float(np.clip(goal[5], 0.0, 100.0))
+
+            # If STOP or another command superseded this tick while reading serial, skip stale write
             with self._lock:
+                if self._cmd_epoch != epoch:
+                    self._prev_measured_q = self.present_q.copy()
+                    self._meas_vel_deg_s = meas_vel
+                    self.present_q = measured
+                    return
+
+            self._robot.bus.sync_write(
+                "Goal_Position", {j: float(goal[i]) for i, j in enumerate(ALL_JOINTS)}
+            )
+            with self._lock:
+                if self._cmd_epoch != epoch:
+                    self._prev_measured_q = self.present_q.copy()
+                    self._meas_vel_deg_s = meas_vel
+                    self.present_q = measured
+                    return
+                self._prev_measured_q = self.present_q.copy()
+                self._meas_vel_deg_s = meas_vel
                 self.present_q = measured
+                self.cmd_q = cmd_q
+                self.cmd_ee = cmd_ee
+                if reconciled:
+                    self.target_q[:5] = cmd_q[:5].copy()
+                self.trim_q = trim_q
+                self._vel_ramp = next_ramp
+                if self.status_msg in ("HOMING", "PARKING") and np.max(np.abs(tgt[:5] - measured[:5])) < 2.5:
+                    self.status_msg = "LIVE"
         else:
-            # Torque disabled: continuously mirror manual pose
+            ee = self.kin.ee_state(measured[:5])
             with self._lock:
+                self._prev_measured_q = self.present_q.copy()
+                self._meas_vel_deg_s = meas_vel
                 self.present_q = measured
                 self.target_q = measured.copy()
-                self.target_ee = self.kin.ee_state(measured[:5])
+                self.cmd_q = measured.copy()
+                self.trim_q = np.zeros(6, dtype=np.float64)
+                self.cmd_ee = ee.copy()
+                self.target_ee = ee.copy()
+                self._vel_ramp = 0.0
 
     def _rotate_xy(self, dx: float, dy: float) -> tuple[float, float]:
         rad = math.radians(self.xy_yaw_deg)
         c, s = math.cos(rad), math.sin(rad)
         return dx * c - dy * s, dx * s + dy * c
+
+    def _is_lagging_worse_unlocked(self, cand_q: np.ndarray) -> str | None:
+        """Only flag LAGGING when a joint is genuinely stalled (high cmd-vs-measured error & near-zero velocity)."""
+        cmd_lag = np.abs(self.cmd_q[:5] - self.present_q[:5])
+        ratios = cmd_lag / MAX_LEAD_DEG[:5]
+        worst = int(np.argmax(ratios))
+        if ratios[worst] < 0.85 or float(self._meas_vel_deg_s[worst]) > 8.0:
+            return None
+        new_err = abs(float(cand_q[worst] - self.present_q[worst]))
+        cur_err = abs(float(self.target_q[worst] - self.present_q[worst]))
+        if new_err > cur_err + 0.5:
+            return ARM_JOINTS[worst]
+        return None
+
+    def _valid_ik_candidate(self, res, ref_q: np.ndarray, max_jump_deg: float = 20.0) -> bool:
+        if not res.converged:
+            return False
+        if res.q_deg[2] < ELBOW_MIN_CARTESIAN_DEG:
+            return False
+        return float(np.max(np.abs(res.q_deg[:4] - ref_q[:4]))) <= max_jump_deg
 
     def apply_ik_step(
         self,
@@ -186,136 +622,383 @@ class RobotController:
         label: str = "",
     ) -> None:
         with self._lock:
+            if self._shutting_down:
+                return
             if not self.connected or not self.torque_enabled:
                 self.status_msg = "TORQUE OFF"
                 return
+            if self._faulted:
+                self.status_msg = "COMM FAULT"
+                return
+
             preset = STEP_PRESETS[self.step_level]
-            rx, ry = self._rotate_xy(dx * preset["xyz_m"], dy * preset["xyz_m"])
+            dx = float(np.clip(dx, -1.0, 1.0))
+            dy = float(np.clip(dy, -1.0, 1.0))
+            dz = float(np.clip(dz, -1.0, 1.0))
+            dpitch = float(np.clip(dpitch, -1.0, 1.0))
+            droll = float(np.clip(droll, -1.0, 1.0))
+            dgrip = float(np.clip(dgrip, -1.0, 1.0))
 
-            tx = self.target_ee["x"] + rx
-            ty = self.target_ee["y"] + ry
-            tz = self.target_ee["z"] + dz * preset["xyz_m"]
-            tpitch = float(np.clip(self.target_ee["pitch_deg"] + dpitch * preset["pitch_deg"], -89.0, 45.0))
-            troll = float(
-                np.clip(
-                    self.target_ee["roll_deg"] + droll * preset["roll_deg"],
-                    self.kin.lower_deg[4],
-                    self.kin.upper_deg[4],
-                )
-            )
-            tgrip = float(np.clip(self.target_q[5] + dgrip * preset["grip"], 0.0, 100.0))
+            # Always apply gripper change independently
+            self.target_q[5] = float(np.clip(self.target_q[5] + dgrip * preset["grip"], 0.0, 100.0))
 
-            # Workspace safety clamp
-            clamped = False
-            if tz < self.cfg.z_min_m:
-                tz = self.cfg.z_min_m
-                clamped = True
-            r_xy = math.hypot(tx, ty)
-            if r_xy < self.cfg.r_min_m and r_xy > 1e-6:
-                scale = self.cfg.r_min_m / r_xy
-                tx *= scale
-                ty *= scale
-                clamped = True
-            elif r_xy > self.cfg.r_max_m:
-                scale = self.cfg.r_max_m / r_xy
-                tx *= scale
-                ty *= scale
-                clamped = True
-
-            # Only run IK if position/pitch/roll actually changed
             if any(v != 0.0 for v in (dx, dy, dz, dpitch, droll)):
-                q_sol, ok, err_m = self.kin.solve_ik(
-                    self.target_q[:5],
-                    np.array([tx, ty, tz], dtype=np.float64),
-                    target_pitch_deg=tpitch,
-                    target_roll_deg=troll,
+                if self._interp_space != "cartesian":
+                    self.cmd_ee = self.kin.ee_state(self.cmd_q[:5])
+
+                cur_ee = self.target_ee.copy()
+                cmd_ee = self.cmd_ee
+                meas_ee = self.kin.ee_state(self.present_q[:5])
+
+                rx, ry = self._rotate_xy(dx * preset["xyz_m"], dy * preset["xyz_m"])
+                rz = dz * preset["xyz_m"]
+
+                # Physical contact guard: if arm is stationary and target Z is already >15mm below
+                # measured Z, refuse further downward push so servos don't grind into the desk.
+                if (
+                    rz < 0.0
+                    and not self.cfg.mock
+                    and float(np.max(self._meas_vel_deg_s[:5])) < 6.0
+                    and (meas_ee["z"] - cur_ee["z"]) > 0.015
+                ):
+                    self.status_msg = "CONTACT"
+                    return
+
+                # Fixed direction reversal: check opposite sign AND >2mm backlog (not meters*meters!)
+                if rx != 0.0 and (cur_ee["x"] - cmd_ee["x"]) * rx < 0.0 and abs(cur_ee["x"] - cmd_ee["x"]) > 0.002:
+                    cur_ee["x"] = cmd_ee["x"]
+                if ry != 0.0 and (cur_ee["y"] - cmd_ee["y"]) * ry < 0.0 and abs(cur_ee["y"] - cmd_ee["y"]) > 0.002:
+                    cur_ee["y"] = cmd_ee["y"]
+                if rz != 0.0 and (cur_ee["z"] - cmd_ee["z"]) * rz < 0.0 and abs(cur_ee["z"] - cmd_ee["z"]) > 0.002:
+                    cur_ee["z"] = cmd_ee["z"]
+
+                # Bound held-key target backlog to at most 30mm ahead of cmd_ee
+                cand_x = cur_ee["x"] + rx
+                cand_y = cur_ee["y"] + ry
+                cand_z = cur_ee["z"] + rz
+                lead_vec = np.array(
+                    [cand_x - cmd_ee["x"], cand_y - cmd_ee["y"], cand_z - cmd_ee["z"]], dtype=np.float64
                 )
-                if ok or err_m < 0.012:
-                    self.target_q[:5] = q_sol
-                    self.target_ee = self.kin.ee_state(q_sol)
-                    self.status_msg = "CLAMPED" if clamped else ("LIMIT" if not ok else "OK")
+                lead_dist = float(np.linalg.norm(lead_vec))
+                max_backlog_m = max(0.030, preset["xyz_m"])
+                if lead_dist > max_backlog_m:
+                    lead_vec *= max_backlog_m / lead_dist
+                    cand_x = cmd_ee["x"] + float(lead_vec[0])
+                    cand_y = cmd_ee["y"] + float(lead_vec[1])
+                    cand_z = cmd_ee["z"] + float(lead_vec[2])
+
+                cur_x, cur_y, cur_z = cur_ee["x"], cur_ee["y"], cur_ee["z"]
+                cur_r = math.hypot(cur_x, cur_y)
+                tx, ty, tz = cand_x, cand_y, cand_z
+                clamped_floor = False
+
+                # Single unified optional Z floor check (None = OFF by default)
+                if self.z_min_m is not None and tz < self.z_min_m:
+                    if cur_z <= self.z_min_m + 1e-4 and rz < 0.0:
+                        self.status_msg = f"Z FLOOR {int(round(self.z_min_m * 1000))}mm"
+                        return
+                    if cur_z >= self.z_min_m:
+                        tz = self.z_min_m
+                        clamped_floor = True
+                    elif rz < 0.0:
+                        self.status_msg = f"Z FLOOR {int(round(self.z_min_m * 1000))}mm"
+                        return
+
+                # Only keep a tiny center-column singularity guard (r_min_m = 25mm); NO outer r_max_m wall!
+                new_r = math.hypot(tx, ty)
+                if new_r < self.cfg.r_min_m and new_r > 1e-6:
+                    r_floor = min(self.cfg.r_min_m, cur_r) if cur_r < self.cfg.r_min_m else self.cfg.r_min_m
+                    if new_r < r_floor:
+                        scale = r_floor / new_r
+                        tx *= scale
+                        ty *= scale
+
+                cur_pitch = cur_ee["pitch_deg"]
+                if dpitch != 0.0:
+                    req_dpitch = dpitch * preset["pitch_deg"]
+                    tpitch = float(np.clip(cur_pitch + req_dpitch, -125.0, 60.0))
                 else:
-                    # Do not update target_ee into unreachable space
-                    self.status_msg = "REACH LIMIT"
+                    req_dpitch = 0.0
+                    tpitch = cur_pitch
+
+                troll = float(
+                    np.clip(
+                        cur_ee["roll_deg"] + droll * preset["roll_deg"],
+                        self.kin.lower_deg[4],
+                        self.kin.upper_deg[4],
+                    )
+                )
+
+                base_xyz = np.array([cur_x, cur_y, cur_z], dtype=np.float64)
+                delta_xyz = np.array([tx - cur_x, ty - cur_y, tz - cur_z], dtype=np.float64)
+                step_dist = float(np.linalg.norm(delta_xyz))
+                is_pure_xyz = (dpitch == 0.0 and droll == 0.0 and step_dist > 1e-5)
+
+                chosen = None
+                status = "OK"
+                last_res = None
+
+                if dpitch != 0.0 and step_dist < 1e-5:
+                    # Pitch step with progressive fallback (100% -> 50% -> 25%) near wrist limits
+                    for frac in (1.0, 0.5, 0.25):
+                        cand_pitch = float(np.clip(cur_pitch + frac * req_dpitch, -125.0, 60.0))
+                        if abs(cand_pitch - cur_pitch) < 0.2:
+                            continue
+                        res = self.kin.solve_ik_detailed(
+                            self.target_q[:5],
+                            base_xyz,
+                            target_pitch_deg=cand_pitch,
+                            target_roll_deg=troll,
+                            accept_pos_m=0.003,
+                            accept_pitch_deg=1.5,
+                        )
+                        last_res = res
+                        if self._valid_ik_candidate(res, self.target_q[:5], max_jump_deg=20.0):
+                            chosen = res
+                            status = "PARTIAL PITCH" if frac < 1.0 else "OK"
+                            break
+                elif is_pure_xyz:
+                    # 1) Full step with strict pitch (tight 20 deg joint jump cap prevents sudden jumps)
+                    res = self.kin.solve_ik_detailed(
+                        self.target_q[:5],
+                        base_xyz + delta_xyz,
+                        target_pitch_deg=tpitch,
+                        target_roll_deg=troll,
+                        accept_pos_m=0.003,
+                        accept_pitch_deg=2.0,
+                    )
+                    last_res = res
+                    if self._valid_ik_candidate(res, self.target_q[:5], max_jump_deg=20.0):
+                        chosen = res
+                        if clamped_floor:
+                            status = f"Z FLOOR {int(round(self.z_min_m * 1000))}mm" if self.z_min_m is not None else "OK"
+
+                    # 2) If full step failed due to large joint jump near folded limit, subdivide BEFORE relaxing pitch
+                    if chosen is None and last_res is not None and last_res.converged:
+                        for frac in (0.5, 0.25):
+                            res = self.kin.solve_ik_detailed(
+                                self.target_q[:5],
+                                base_xyz + frac * delta_xyz,
+                                target_pitch_deg=tpitch,
+                                target_roll_deg=troll,
+                                accept_pos_m=0.003,
+                                accept_pitch_deg=2.0,
+                            )
+                            last_res = res
+                            if self._valid_ik_candidate(res, self.target_q[:5], max_jump_deg=20.0):
+                                chosen = res
+                                status = "PARTIAL STEP"
+                                break
+
+                    # 3) Smooth pitch relaxation for reaching far forward, high up, or close in
+                    if chosen is None:
+                        for pw, max_p_err in ((0.015, 25.0), (0.0, 180.0)):
+                            for frac in (1.0, 0.5):
+                                cand_xyz = base_xyz + frac * delta_xyz
+                                res = self.kin.solve_ik_detailed(
+                                    self.target_q[:5],
+                                    cand_xyz,
+                                    target_pitch_deg=tpitch if pw > 0.0 else None,
+                                    target_roll_deg=troll,
+                                    pitch_weight=pw if pw > 0.0 else 0.08,
+                                    accept_pos_m=0.003,
+                                    accept_pitch_deg=max_p_err,
+                                )
+                                last_res = res
+                                if self._valid_ik_candidate(res, self.target_q[:5], max_jump_deg=22.0):
+                                    new_pos = self.kin.ee_state(res.q_deg)
+                                    prog = float(
+                                        np.dot(
+                                            np.array(
+                                                [new_pos["x"] - cur_x, new_pos["y"] - cur_y, new_pos["z"] - cur_z]
+                                            ),
+                                            delta_xyz / step_dist,
+                                        )
+                                    )
+                                    if prog > 0.25 * frac * step_dist:
+                                        chosen = res
+                                        status = "PITCH RELAXED"
+                                        break
+                            if chosen is not None:
+                                break
+
+                    # 4) Tangential constant-radius edge slide so A/D always work at max reach
+                    if chosen is None and (rx != 0.0 or ry != 0.0):
+                        cand_r = math.hypot(tx, ty)
+                        if cand_r > cur_r + 1e-5 and cur_r > 1e-5:
+                            scale = cur_r / cand_r
+                            arc_xyz = np.array([tx * scale, ty * scale, tz], dtype=np.float64)
+                            if float(np.linalg.norm(arc_xyz - base_xyz)) > 1e-4:
+                                res = self.kin.solve_ik_detailed(
+                                    self.target_q[:5],
+                                    arc_xyz,
+                                    target_pitch_deg=tpitch,
+                                    target_roll_deg=troll,
+                                    accept_pos_m=0.003,
+                                    accept_pitch_deg=3.0,
+                                )
+                                last_res = res
+                                if self._valid_ik_candidate(res, self.target_q[:5], max_jump_deg=22.0):
+                                    chosen = res
+                                    status = "EDGE SLIDE"
+                else:
+                    # Pure roll or combined move
+                    res = self.kin.solve_ik_detailed(
+                        self.target_q[:5],
+                        base_xyz + delta_xyz,
+                        target_pitch_deg=tpitch,
+                        target_roll_deg=troll,
+                        accept_pos_m=0.003,
+                        accept_pitch_deg=2.0,
+                    )
+                    last_res = res
+                    if res.converged:
+                        chosen = res
+                        if droll != 0.0 and abs(troll - cur_ee["roll_deg"]) < 0.2:
+                            status = "LIMIT: wrist_roll"
+
+                if chosen is not None:
+                    lag_joint = None if self.cfg.mock else self._is_lagging_worse_unlocked(chosen.q_deg)
+                    if lag_joint is not None:
+                        self.status_msg = f"LAGGING: {lag_joint}"
+                    else:
+                        self._interp_space = "cartesian"
+                        self.target_q[:5] = chosen.q_deg
+                        self.target_ee = self.kin.ee_state(chosen.q_deg)
+                        self._cmd_epoch += 1
+                        self.status_msg = status
+                else:
+                    sat = last_res.saturated_joints if last_res is not None else ()
+                    if dpitch != 0.0 and "wrist_flex" in sat:
+                        self.status_msg = "PITCH LIMIT: move back (S)"
+                    elif "wrist_flex" in sat and dx < 0:
+                        self.status_msg = "BACK LIMIT: lower Z (F)"
+                    elif sat:
+                        self.status_msg = f"LIMIT: {sat[0]}"
+                    else:
+                        self.status_msg = "REACH LIMIT"
             else:
                 self.status_msg = "OK"
 
-            self.target_q[5] = tgrip
             if label:
                 self.last_action = label
                 self.last_action_ts = time.time()
+        self._wake_event.set()
 
     def apply_joint_step(self, joint: str, direction: float, label: str = "") -> None:
         if joint not in ALL_JOINTS:
             return
         idx = ALL_JOINTS.index(joint)
+        direction = float(np.clip(direction, -1.0, 1.0))
         with self._lock:
+            if self._shutting_down:
+                return
             if not self.connected or not self.torque_enabled:
                 self.status_msg = "TORQUE OFF"
+                return
+            if self._faulted:
+                self.status_msg = "COMM FAULT"
                 return
             preset = STEP_PRESETS[self.step_level]
             if idx == 5:
                 self.target_q[5] = float(np.clip(self.target_q[5] + direction * preset["grip"], 0.0, 100.0))
+                self.status_msg = "OK"
             else:
                 step = direction * preset["joint_deg"]
-                self.target_q[idx] = float(
-                    np.clip(self.target_q[idx] + step, self.kin.lower_deg[idx], self.kin.upper_deg[idx])
-                )
-                self.target_ee = self.kin.ee_state(self.target_q[:5])
-            self.status_msg = "OK"
+                cand_q = self.target_q[:5].copy()
+                cand_q[idx] = float(np.clip(cand_q[idx] + step, self.kin.lower_deg[idx], self.kin.upper_deg[idx]))
+                if abs(cand_q[idx] - self.target_q[idx]) < 0.05:
+                    self.status_msg = f"LIMIT: {joint}"
+                    return
+                cur_z = self.kin.ee_state(self.target_q[:5])["z"]
+                new_ee = self.kin.ee_state(cand_q)
+                if self.z_min_m is not None and new_ee["z"] < self.z_min_m and new_ee["z"] < cur_z:
+                    self.status_msg = f"Z FLOOR {int(round(self.z_min_m * 1000))}mm"
+                    return
+                self._interp_space = "joint"
+                self.target_q[:5] = cand_q
+                self.target_ee = new_ee
+                self._cmd_epoch += 1
+                self.status_msg = "OK"
             if label:
                 self.last_action = label
                 self.last_action_ts = time.time()
+        self._wake_event.set()
 
     def set_gripper(self, value: float, label: str = "") -> None:
         with self._lock:
+            if self._shutting_down or self._faulted:
+                return
             if not self.connected or not self.torque_enabled:
                 self.status_msg = "TORQUE OFF"
                 return
             self.target_q[5] = float(np.clip(value, 0.0, 100.0))
+            self._cmd_epoch += 1
             self.status_msg = "OK"
             if label:
                 self.last_action = label
                 self.last_action_ts = time.time()
+        self._wake_event.set()
 
     def go_home(self) -> None:
         with self._lock:
+            if self._shutting_down or self._faulted:
+                return
             if not self.connected or not self.torque_enabled:
                 self.status_msg = "TORQUE OFF"
                 return
-            self.target_q = HOME_Q.copy()
-            self.target_ee = self.kin.ee_state(self.target_q[:5])
+            home_goal = HOME_Q.copy()
+            home_goal[5] = float(self.target_q[5])  # preserve commanded grip so HOME never drops an object!
+            self._interp_space = "joint"
+            self.target_q = home_goal
+            self.target_ee = self.kin.ee_state(home_goal[:5])
+            self._cmd_epoch += 1
             self.status_msg = "HOMING"
             self.last_action = "HOME"
             self.last_action_ts = time.time()
 
     def stop_motion(self) -> None:
         with self._lock:
-            self.target_q = self.present_q.copy()
-            self.target_ee = self.kin.ee_state(self.present_q[:5])
+            hold_q = np.clip(self.cmd_q, self.present_q - MAX_LEAD_DEG * 0.5, self.present_q + MAX_LEAD_DEG * 0.5)
+            ee = self.kin.ee_state(hold_q[:5])
+            self.target_q = hold_q.copy()
+            self.cmd_q = hold_q.copy()
+            self.cmd_ee = ee.copy()
+            self.target_ee = ee.copy()
+            self._vel_ramp = 0.0
+            self._cmd_epoch += 1
             self.status_msg = "STOPPED"
             self.last_action = "STOP"
             self.last_action_ts = time.time()
+        self._wake_event.set()
+
+    def release_hold(self) -> None:
+        """Smoothly stop right at current cmd_q when a held key is released (zero coasting)."""
+        with self._lock:
+            if not self.connected or not self.torque_enabled or self._shutting_down:
+                return
+            ee = self.kin.ee_state(self.cmd_q[:5])
+            self.target_q = self.cmd_q.copy()
+            self.cmd_ee = ee.copy()
+            self.target_ee = ee.copy()
+            self._vel_ramp = 0.0
+            self._cmd_epoch += 1
+        self._wake_event.set()
 
     def set_torque(self, enabled: bool) -> None:
         with self._lock:
-            if not self.connected:
+            if not self.connected or self._shutting_down:
                 return
-            self.torque_enabled = bool(enabled)
-            if not self.cfg.mock and self._robot is not None:
-                if enabled:
-                    self._robot.bus.enable_torque()
-                else:
-                    self._robot.bus.disable_torque()
-            self.target_q = self.present_q.copy()
-            self.target_ee = self.kin.ee_state(self.present_q[:5])
-            self.status_msg = "LIVE" if enabled else "TORQUE OFF"
+            self._pending_torque = bool(enabled)
+            self._cmd_epoch += 1
+            self.status_msg = "ENABLING..." if enabled else "DISABLING..."
 
     def set_mode(self, mode: str) -> None:
         if mode not in ("ik", "joint"):
             return
         with self._lock:
             self.mode = mode
+            self.cmd_ee = self.kin.ee_state(self.cmd_q[:5])
             self.target_ee = self.kin.ee_state(self.target_q[:5])
 
     def set_step_level(self, level: str) -> None:
@@ -328,9 +1011,35 @@ class RobotController:
         with self._lock:
             self.xy_yaw_deg = float(yaw_deg) % 360.0
 
+    def set_z_floor(self, z_min_m: float | None) -> float | None:
+        with self._lock:
+            if z_min_m is None:
+                self.z_min_m = None
+                self.status_msg = "FLOOR OFF"
+            else:
+                self.z_min_m = float(np.clip(z_min_m, -0.15, 0.25))
+                self.status_msg = f"FLOOR {int(round(self.z_min_m * 1000))}mm"
+            return self.z_min_m
+
+    def set_z_floor_here(self) -> float:
+        with self._lock:
+            cur_z = self.kin.ee_state(self.present_q[:5])["z"]
+            self.z_min_m = round(float(cur_z), 4)
+            self.status_msg = f"FLOOR {int(round(self.z_min_m * 1000))}mm"
+            return self.z_min_m
+
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             cur_ee = self.kin.ee_state(self.present_q[:5])
+            tgt_ee = self.target_ee
+            max_err_deg = float(np.max(np.abs(self.target_q[:5] - self.present_q[:5])))
+            grip_err = abs(float(self.target_q[5] - self.present_q[5]))
+            tip_err_mm = math.sqrt(
+                (tgt_ee["x"] - cur_ee["x"]) ** 2
+                + (tgt_ee["y"] - cur_ee["y"]) ** 2
+                + (tgt_ee["z"] - cur_ee["z"]) ** 2
+            ) * 1000.0
+            moving = bool(self.torque_enabled and (max_err_deg > 1.8 or tip_err_mm > 3.5 or grip_err > 3.0))
             return {
                 "connected": self.connected,
                 "mock": self.cfg.mock,
@@ -339,7 +1048,13 @@ class RobotController:
                 "step_level": self.step_level,
                 "step_preset": STEP_PRESETS[self.step_level],
                 "xy_yaw_deg": self.xy_yaw_deg,
+                "z_min_mm": None if self.z_min_m is None else round(self.z_min_m * 1000.0, 1),
                 "status": self.status_msg,
+                "moving": moving,
+                "max_err_deg": round(max_err_deg, 1),
+                "tip_err_mm": round(tip_err_mm, 1),
+                "control_hz": round(self._actual_hz, 1),
+                "tick_ms": round(self._last_tick_ms, 1),
                 "last_action": self.last_action,
                 "ee": {
                     "x_mm": round(cur_ee["x"] * 1000.0, 1),
@@ -349,5 +1064,16 @@ class RobotController:
                     "roll_deg": round(cur_ee["roll_deg"], 1),
                     "grip_pct": round(float(self.present_q[5]), 1),
                 },
+                "target_ee": {
+                    "x_mm": round(tgt_ee["x"] * 1000.0, 1),
+                    "y_mm": round(tgt_ee["y"] * 1000.0, 1),
+                    "z_mm": round(tgt_ee["z"] * 1000.0, 1),
+                    "pitch_deg": round(tgt_ee["pitch_deg"], 1),
+                    "roll_deg": round(tgt_ee["roll_deg"], 1),
+                    "grip_pct": round(float(self.target_q[5]), 1),
+                },
                 "joints": {j: round(float(self.present_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
+                "target_joints": {j: round(float(self.target_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
+                "cmd_joints": {j: round(float(self.cmd_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
+                "trim_joints": {j: round(float(self.trim_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
             }

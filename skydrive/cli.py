@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
+import threading
+import time
+import webbrowser
 
 import uvicorn
 
 from .cameras import CameraManager, CameraSpec
 from .robot import RobotConfig, RobotController
 from .server import create_app
+from .session_log import SessionLogger
+from .settings import load_settings
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,12 +30,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--width", type=int, default=640, help="Camera capture width")
     p.add_argument("--height", type=int, default=480, help="Camera capture height")
     p.add_argument("--fps", type=int, default=30, help="Camera capture FPS")
-    p.add_argument("--z-min", type=float, default=0.015, help="Minimum safe Z height in meters")
-    p.add_argument("--xy-yaw", type=float, default=0.0, help="Rotate WASD XY plane (degrees: 0, 90, 180, 270)")
+    p.add_argument("--z-min", type=float, default=None, help="Optional minimum Z floor in meters (default: off)")
+    p.add_argument("--xy-yaw", type=float, default=None, help="Rotate WASD XY plane (degrees: 0, 90, 180, 270)")
     p.add_argument("--host", default="127.0.0.1", help="HTTP bind host")
     p.add_argument("--http-port", type=int, default=8420, help="HTTP bind port")
     p.add_argument("--mock", action="store_true", help="Run in simulation mode without robot or cameras")
     p.add_argument("--no-cameras", action="store_true", help="Connect to robot without opening cameras")
+    p.add_argument("--no-browser", action="store_true", help="Do not automatically open the browser on startup")
+    p.add_argument("--keep-alive", action="store_true", help="Keep server running after the browser tab is closed")
+    p.add_argument("--no-park", action="store_true", help="Skip graceful park motion before torque-off on exit")
     return p
 
 
@@ -41,24 +50,87 @@ def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args(argv)
 
+    saved = load_settings()
+    xy_yaw = float(saved.get("xy_yaw_deg", 0.0)) if args.xy_yaw is None else float(args.xy_yaw)
+    z_min_saved = saved.get("z_min_m", None)
+    z_min = (None if z_min_saved is None else float(z_min_saved)) if args.z_min is None else float(args.z_min)
+    fixed_rot = int(saved.get("cam_rot_fixed", 0)) % 360
+    handeye_rot = int(saved.get("cam_rot_handeye", 0)) % 360
+
     robot_cfg = RobotConfig(
         port=args.port,
         robot_id=args.robot_id,
         mock=args.mock,
-        z_min_m=args.z_min,
-        xy_yaw_deg=args.xy_yaw,
+        z_min_m=z_min,
+        xy_yaw_deg=xy_yaw,
+        park_on_exit=not args.no_park,
     )
     robot = RobotController(robot_cfg)
 
     cam_specs = [
-        CameraSpec("fixed", _parse_cam_id(args.fixed_cam), args.width, args.height, args.fps),
-        CameraSpec("handeye", _parse_cam_id(args.handeye_cam), args.width, args.height, args.fps),
+        CameraSpec("fixed", _parse_cam_id(args.fixed_cam), args.width, args.height, args.fps, rotation_deg=fixed_rot),
+        CameraSpec(
+            "handeye", _parse_cam_id(args.handeye_cam), args.width, args.height, args.fps, rotation_deg=handeye_rot
+        ),
     ]
     cameras = CameraManager(cam_specs, mock=(args.mock or args.no_cameras))
-    app = create_app(robot, cameras)
+    # Pre-open cameras on the main thread so macOS AVFoundation auth works cleanly
+    cameras.preopen()
 
-    print(f"\n  SKYDRIVE running at http://{args.host}:{args.http_port}\n")
-    uvicorn.run(app, host=args.host, port=args.http_port, log_level="warning")
+    server_holder: list[uvicorn.Server] = []
+
+    def request_shutdown() -> None:
+        if server_holder:
+            server_holder[0].should_exit = True
+
+    session_logger = SessionLogger(enabled=not args.mock)
+    app = create_app(
+        robot,
+        cameras,
+        auto_close=not args.keep_alive,
+        on_browser_close=request_shutdown,
+        session_logger=session_logger,
+    )
+
+    config = uvicorn.Config(
+        app,
+        host=args.host,
+        port=args.http_port,
+        log_level="warning",
+        timeout_graceful_shutdown=3,
+    )
+    server = uvicorn.Server(config)
+    server_holder.append(server)
+
+    # Also park gracefully if the terminal window is closed (SIGHUP)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, lambda _sig, _frame: request_shutdown())
+
+    url = f"http://{args.host}:{args.http_port}"
+    print(f"\n  SKYDRIVE running at {url}")
+    if session_logger.path is not None:
+        print(f"  Move log: {session_logger.path}\n")
+    else:
+        print()
+
+    if not args.no_browser:
+        def _open_when_ready() -> None:
+            deadline = time.monotonic() + 10.0
+            while not server.started and not server.should_exit and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if server.started and not server.should_exit:
+                webbrowser.open(url)
+
+        threading.Thread(target=_open_when_ready, name="skydrive-browser", daemon=True).start()
+
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cameras.stop()
+        robot.disconnect()
+        session_logger.close()
 
 
 if __name__ == "__main__":
