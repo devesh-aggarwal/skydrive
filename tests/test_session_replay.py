@@ -271,12 +271,61 @@ def test_stale_upward_trim_does_not_false_trigger_contact() -> None:
     rc.cmd_ee = rc.target_ee.copy()
     rc._meas_vel_deg_s[:] = 0.0
 
-    # Next F DOWN must NOT false-trigger CONTACT, and ticks must unwind the stale upward trim & descend!
+    # 1) Immediate F DOWN while goal is held up by stale trim must NOT false-trigger CONTACT
     rc.apply_ik_step(dz=-1.0, label="F DOWN")
     assert rc.status_msg != "CONTACT", f"False CONTACT triggered while goal was held up by stale trim! ({rc.status_msg})"
-    _run_ticks(rc, bus, 60)
+
+    # 2) While settled with stale upward trim & pressing down, ticks must unwind trim toward 0 and descend
+    rc.cmd_q = rc.target_q.copy()
+    rc.cmd_ee = rc.target_ee.copy()
+    rc._meas_vel_deg_s[:] = 0.0
+    _run_ticks(rc, bus, 30)
+    assert rc.trim_q[1] > -3.495, f"Stale upward trim stayed frozen instead of unwinding: {rc.trim_q[1]:.4f}"
+    _run_ticks(rc, bus, 40)
     ee1 = rc.kin.ee_state(rc.present_q[:5])
     assert ee1["z"] < ee0["z"] - 0.015, f"Arm failed to descend after stale upward trim: z={ee0['z']*1000:.1f}->{ee1['z']*1000:.1f}mm"
+
+
+def test_no_stick_slip_jitter_and_macbook_cam_filter() -> None:
+    """Verify trim deadband stops stick-slip jitter and MacBook camera filter rejects monitor cameras."""
+    from skydrive.cameras import is_macbook_camera_name
+
+    # MacBook camera filter: accepts built-in MacBook/FaceTime, strictly rejects monitor/Desk View/iPhone
+    assert is_macbook_camera_name("MacBook Pro Camera")
+    assert is_macbook_camera_name("FaceTime HD Camera")
+    assert not is_macbook_camera_name("Studio Display Camera")
+    assert not is_macbook_camera_name("LG UltraFine Display Camera")
+    assert not is_macbook_camera_name("External Monitor Camera")
+    assert not is_macbook_camera_name("MacBook Pro Desk View Camera")
+    assert not is_macbook_camera_name("Devesh’s iPhone Camera")
+    assert not is_macbook_camera_name("Capture screen 0")
+
+    # Stick-slip jitter test: settled arm with sub-deadband stiction error (0.8 deg) must NOT wind up trim_q
+    q_hold = np.array([-17.6, -1.5, 6.3, 42.1, -7.7, 50.0], dtype=np.float64)
+    rc, bus = _make_hw_controller(q_hold)
+    # Offset cmd_q/target_q by 0.8 deg (typical STS3215 stiction) on all joints
+    rc.cmd_q = q_hold + np.array([0.8, -0.8, 0.8, -0.8, 0.8, 0.0], dtype=np.float64)
+    rc.target_q = rc.cmd_q.copy()
+    rc.cmd_ee = rc.kin.ee_state(rc.cmd_q[:5])
+    rc.target_ee = rc.cmd_ee.copy()
+    rc._meas_vel_deg_s[:] = 0.0
+
+    # Keep measured stuck at q_hold (simulating stiction) while ticking 100 times (2s)
+    orig_sync_write = bus.sync_write
+    write_count = 0
+
+    def counting_write(reg: str, values: dict[str, float]) -> None:
+        nonlocal write_count
+        write_count += 1
+        orig_sync_write(reg, values)
+
+    bus.sync_write = counting_write  # type: ignore[method-assign]
+    for _ in range(100):
+        bus.q = q_hold.copy()  # stiction holds servo at q_hold
+        rc._tick(0.02)
+
+    assert np.allclose(rc.trim_q, 0.0, atol=1e-6), f"trim_q wound up inside stiction deadband: {rc.trim_q}"
+    assert write_count <= 2, f"Redundant settled Goal_Position writes caused jitter: {write_count} writes"
 
 
 if __name__ == "__main__":
@@ -284,6 +333,8 @@ if __name__ == "__main__":
     print("test_pen_descent_reaches_below_zero_and_triggers_contact: PASS")
     test_stale_upward_trim_does_not_false_trigger_contact()
     print("test_stale_upward_trim_does_not_false_trigger_contact: PASS")
+    test_no_stick_slip_jitter_and_macbook_cam_filter()
+    print("test_no_stick_slip_jitter_and_macbook_cam_filter: PASS")
     test_hold_w_from_parked_pose_no_lagging()
     print("test_hold_w_from_parked_pose_no_lagging: PASS")
     test_instant_direction_reversal_after_held_key()

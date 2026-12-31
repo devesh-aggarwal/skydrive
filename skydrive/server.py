@@ -145,13 +145,14 @@ def create_app(
 
         async def generator():
             last_seq = 0
-            while not shutdown_event.is_set():
+            worker = cameras.workers[cam_name]
+            while not shutdown_event.is_set() and worker.enabled:
                 if await request.is_disconnected():
                     break
                 frame, last_seq = await asyncio.to_thread(
                     cameras.wait_next_frame, cam_name, last_seq, 0.4
                 )
-                if shutdown_event.is_set():
+                if shutdown_event.is_set() or not worker.enabled:
                     break
                 if frame:
                     yield (
@@ -213,6 +214,13 @@ def create_app(
             deg = cameras.rotate(cam)
             if cam in cameras.workers:
                 save_settings({f"cam_rot_{cam}": deg})
+        elif cmd == "set_cam_enabled":
+            cam = str(msg.get("cam", ""))
+            enabled = bool(msg.get("enabled", False))
+            if cam in cameras.workers:
+                actual = cameras.set_enabled(cam, enabled)
+                if cam == "macbook":
+                    save_settings({"macbook_cam_enabled": actual})
         elif cmd == "set_xy_yaw":
             yaw = _finite_float(msg.get("yaw_deg", 0.0)) % 360.0
             robot.set_xy_yaw(yaw)

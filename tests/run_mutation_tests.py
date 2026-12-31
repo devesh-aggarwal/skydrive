@@ -92,6 +92,12 @@ MUTANTS = [
     ("robot_release_hold_noop", "skydrive/robot.py",
      "self.target_q = self.cmd_q.copy()",
      "pass"),
+    (
+        "robot_trim_deadband_off",
+        "skydrive/robot.py",
+        "TRIM_DEADBAND_DEG = 1.2",
+        "TRIM_DEADBAND_DEG = 0.0",
+    ),
 ]
 
 

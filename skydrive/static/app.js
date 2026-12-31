@@ -3,8 +3,8 @@
   let ws = null;
   let mode = "ik";
   let torque = true;
-  let xyYaw = 0;
-  let zFloorMm = null;
+  let macbookAvailable = false;
+  let macbookEnabled = false;
   let allowReconnect = true;
   let toastTimer = null;
   const heldState = new Map(); // key -> { delayId, intervalId, streamed }
@@ -66,6 +66,44 @@
       return true;
     }
     return false;
+  }
+
+  function syncMacbookPanel(enabled, available) {
+    const btn = document.getElementById("btn-macbook-cam");
+    const panel = document.getElementById("panel-macbook");
+    const grid = document.getElementById("cameras-grid");
+    const img = document.getElementById("img-macbook");
+    if (!btn || !panel || !grid || !img) return;
+
+    macbookAvailable = available;
+    const prevEnabled = macbookEnabled;
+    macbookEnabled = available && enabled;
+
+    btn.disabled = !available;
+    if (!available) {
+      btn.textContent = "MACBOOK CAM: N/A";
+      btn.classList.remove("active");
+    } else {
+      btn.textContent = macbookEnabled ? "MACBOOK CAM: ON" : "MACBOOK CAM: OFF";
+      btn.classList.toggle("active", macbookEnabled);
+    }
+
+    panel.classList.toggle("hidden", !macbookEnabled);
+    grid.classList.toggle("three-cams", macbookEnabled);
+
+    if (macbookEnabled && (!prevEnabled || !img.getAttribute("src"))) {
+      img.src = `/stream/macbook?t=${Date.now()}`;
+    } else if (!macbookEnabled && img.getAttribute("src")) {
+      img.removeAttribute("src");
+    }
+  }
+
+  function setGuideVisible(visible) {
+    const modal = document.getElementById("guide-modal");
+    const btn = document.getElementById("btn-guide");
+    if (!modal || !btn) return;
+    modal.classList.toggle("hidden", !visible);
+    btn.classList.toggle("active", visible);
   }
 
   function triggerStop() {
@@ -222,7 +260,6 @@
       stopAllHolds();
       torque = nextTorque;
     }
-    xyYaw = Number(s.xy_yaw_deg || 0);
 
     const badge = document.getElementById("conn-badge");
     if (!s.connected) {
@@ -266,13 +303,8 @@
     tBtn.textContent = torque ? "TORQUE: ON" : "TORQUE: OFF";
     tBtn.className = "action-btn " + (torque ? "action-on" : "action-off");
 
-    document.getElementById("btn-xy-yaw").textContent = `XY ${Math.round(xyYaw)}°`;
-    zFloorMm = s.z_min_mm === undefined ? null : s.z_min_mm;
-    const fBtn = document.getElementById("btn-z-floor");
-    if (fBtn) {
-      fBtn.textContent = zFloorMm === null ? "FLOOR: OFF" : `FLOOR ${Math.round(zFloorMm)}mm`;
-      fBtn.classList.toggle("active", zFloorMm !== null);
-    }
+    const mb = s.cameras && s.cameras.macbook;
+    syncMacbookPanel(Boolean(mb && mb.enabled), Boolean(mb));
 
     if (s.ee) {
       document.getElementById("t-x").textContent = `${s.ee.x_mm.toFixed(0)}mm`;
@@ -363,17 +395,19 @@
     stopAllHolds();
     send({ cmd: "set_torque", enabled: !torque });
   });
-  document.getElementById("btn-xy-yaw").addEventListener("click", () => {
-    send({ cmd: "set_xy_yaw", yaw_deg: (xyYaw + 90) % 360 });
+  document.getElementById("btn-macbook-cam").addEventListener("click", () => {
+    if (!macbookAvailable) return;
+    const next = !macbookEnabled;
+    send({ cmd: "set_cam_enabled", cam: "macbook", enabled: next });
+    showToast(next ? "MACBOOK CAMERA ON" : "MACBOOK CAMERA OFF", "info", 1000);
   });
-  document.getElementById("btn-z-floor").addEventListener("click", () => {
-    if (zFloorMm === null) {
-      send({ cmd: "set_z_floor", z_min_m: "here" });
-      showToast("Z FLOOR SET AT CURRENT HEIGHT", "info", 1200);
-    } else {
-      send({ cmd: "set_z_floor", z_min_m: null });
-      showToast("Z FLOOR OFF", "info", 1000);
-    }
+  document.getElementById("btn-guide").addEventListener("click", () => {
+    const modal = document.getElementById("guide-modal");
+    setGuideVisible(modal.classList.contains("hidden"));
+  });
+  document.getElementById("btn-guide-close").addEventListener("click", () => setGuideVisible(false));
+  document.getElementById("guide-modal").addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) setGuideVisible(false);
   });
   document.querySelectorAll("[data-rotate]").forEach((btn) => {
     btn.addEventListener("click", () => send({ cmd: "rotate_cam", cam: btn.dataset.rotate }));

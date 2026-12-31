@@ -34,7 +34,16 @@ STEP_PRESETS: dict[str, dict[str, float]] = {
 MAX_LEAD_DEG = np.array([14.0, 16.0, 14.0, 12.0, 12.0, 22.0], dtype=np.float64)
 
 # Max clamped gravity-droop integral trim (deg) per joint.
-MAX_TRIM_DEG = np.array([3.0, 8.0, 6.0, 4.0, 2.0, 0.0], dtype=np.float64)
+# Only pitch-plane joints (shoulder_lift, elbow_flex, wrist_flex) carry gravity load;
+# pan and wrist_roll have zero gravity trim so they never hunt.
+MAX_TRIM_DEG = np.array([0.0, 6.0, 5.0, 3.0, 0.0, 0.0], dtype=np.float64)
+
+# Deadband (deg) around cmd_q where gravity trim stops integrating, eliminating
+# stick-slip hunting / jitter against STS3215 servo stiction after many moves.
+TRIM_DEADBAND_DEG = 1.2
+
+# Minimum Goal_Position change (deg) required to write to the bus while settled.
+GOAL_WRITE_DEADBAND_DEG = 0.20
 
 # Keep elbow_flex above straight-arm flip singularity (~-76 deg in so101_new_calib.urdf)
 # during Cartesian IK so the arm never flips branches and stalls.
@@ -99,6 +108,7 @@ class RobotController:
         self.target_q: np.ndarray = HOME_Q.copy()
         self.cmd_q: np.ndarray = HOME_Q.copy()
         self.trim_q: np.ndarray = np.zeros(6, dtype=np.float64)
+        self._last_written_goal_q: np.ndarray | None = None
         self.cmd_ee: dict[str, float] = self.kin.ee_state(HOME_Q[:5])
         self.target_ee: dict[str, float] = self.kin.ee_state(HOME_Q[:5])
         self._interp_space: str = "joint"  # "cartesian" | "joint"
@@ -171,6 +181,7 @@ class RobotController:
             self.target_q = q.copy()
             self.cmd_q = q.copy()
             self.trim_q = np.zeros(6, dtype=np.float64)
+            self._last_written_goal_q = q.copy()
             ee = self.kin.ee_state(q[:5])
             self.cmd_ee = ee.copy()
             self.target_ee = ee.copy()
@@ -479,6 +490,7 @@ class RobotController:
                 self.target_q = tgt.copy()
                 self.cmd_q = cmd_q.copy()
                 self.trim_q = trim_q.copy()
+                self._last_written_goal_q = None
                 self.cmd_ee = ee.copy()
                 self.target_ee = ee.copy()
                 self._vel_ramp = 0.0
@@ -531,10 +543,12 @@ class RobotController:
                 and (meas_ee["z"] - tgt_ee["z"]) > 0.012
             )
 
-            # Hold integral gravity trim frozen during motion; integrate when settled & low velocity.
+            # Hold integral gravity trim frozen during motion; integrate only outside
+            # TRIM_DEADBAND_DEG when settled & low velocity so stiction never causes hunting/jitter.
             err_from_cmd = cmd_q - measured
+            deadband_err = np.sign(err_from_cmd) * np.maximum(np.abs(err_from_cmd) - TRIM_DEADBAND_DEG, 0.0)
             at_target = (np.abs(tgt - cmd_q) < 1.0) & (meas_vel < 12.0)
-            trim_rate = np.where(at_target, 0.85 * err_from_cmd * dt, 0.0)
+            trim_rate = np.where(at_target, 0.45 * deadband_err * dt, 0.0)
             prev_trim = trim_q
             trim_q = np.clip(trim_q + trim_rate, -MAX_TRIM_DEG, MAX_TRIM_DEG)
             if pressing_down:
@@ -554,16 +568,26 @@ class RobotController:
                     self._meas_vel_deg_s = meas_vel
                     self.present_q = measured
                     return
+                last_written = self._last_written_goal_q
 
-            self._robot.bus.sync_write(
-                "Goal_Position", {j: float(goal[i]) for i, j in enumerate(ALL_JOINTS)}
+            settled_all = bool(np.all(np.abs(tgt - cmd_q) < 0.25))
+            should_write = (
+                not settled_all
+                or last_written is None
+                or float(np.max(np.abs(goal - last_written))) >= GOAL_WRITE_DEADBAND_DEG
             )
+            if should_write:
+                self._robot.bus.sync_write(
+                    "Goal_Position", {j: float(goal[i]) for i, j in enumerate(ALL_JOINTS)}
+                )
             with self._lock:
                 if self._cmd_epoch != epoch:
                     self._prev_measured_q = self.present_q.copy()
                     self._meas_vel_deg_s = meas_vel
                     self.present_q = measured
                     return
+                if should_write:
+                    self._last_written_goal_q = goal.copy()
                 self._prev_measured_q = self.present_q.copy()
                 self._meas_vel_deg_s = meas_vel
                 self.present_q = measured
@@ -975,6 +999,7 @@ class RobotController:
             self.cmd_ee = ee.copy()
             self.target_ee = ee.copy()
             self._vel_ramp = 0.0
+            self._last_written_goal_q = None
             self._cmd_epoch += 1
             self.status_msg = "STOPPED"
             self.last_action = "STOP"
@@ -991,6 +1016,7 @@ class RobotController:
             self.cmd_ee = ee.copy()
             self.target_ee = ee.copy()
             self._vel_ramp = 0.0
+            self._last_written_goal_q = None
             self._cmd_epoch += 1
         self._wake_event.set()
 

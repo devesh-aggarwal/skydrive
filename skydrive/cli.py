@@ -11,7 +11,7 @@ import webbrowser
 
 import uvicorn
 
-from .cameras import CameraManager, CameraSpec
+from .cameras import CameraManager, CameraSpec, detect_macbook_camera
 from .robot import RobotConfig, RobotController
 from .server import create_app
 from .session_log import SessionLogger
@@ -27,6 +27,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--robot-id", default="my_awesome_follower_arm", help="LeRobot follower calibration ID")
     p.add_argument("--fixed-cam", default="0", help="OpenCV index or path for overhead fixed camera")
     p.add_argument("--handeye-cam", default="1", help="OpenCV index or path for hand-eye camera")
+    p.add_argument(
+        "--macbook-cam",
+        default=None,
+        help="Optional OpenCV index or path for built-in MacBook camera (default: auto-detect, 'none' to disable)",
+    )
     p.add_argument("--width", type=int, default=640, help="Camera capture width")
     p.add_argument("--height", type=int, default=480, help="Camera capture height")
     p.add_argument("--fps", type=int, default=30, help="Camera capture FPS")
@@ -56,6 +61,8 @@ def main(argv: list[str] | None = None) -> None:
     z_min = (None if z_min_saved is None else float(z_min_saved)) if args.z_min is None else float(args.z_min)
     fixed_rot = int(saved.get("cam_rot_fixed", 0)) % 360
     handeye_rot = int(saved.get("cam_rot_handeye", 0)) % 360
+    macbook_rot = int(saved.get("cam_rot_macbook", 0)) % 360
+    macbook_enabled = bool(saved.get("macbook_cam_enabled", False))
 
     robot_cfg = RobotConfig(
         port=args.port,
@@ -73,6 +80,49 @@ def main(argv: list[str] | None = None) -> None:
             "handeye", _parse_cam_id(args.handeye_cam), args.width, args.height, args.fps, rotation_deg=handeye_rot
         ),
     ]
+    if args.macbook_cam != "none":
+        if args.macbook_cam is not None:
+            cam_specs.append(
+                CameraSpec(
+                    "macbook",
+                    _parse_cam_id(args.macbook_cam),
+                    args.width,
+                    args.height,
+                    args.fps,
+                    rotation_deg=macbook_rot,
+                    enabled=macbook_enabled,
+                    device_label="MacBook Camera",
+                )
+            )
+        elif args.mock or args.no_cameras:
+            cam_specs.append(
+                CameraSpec(
+                    "macbook",
+                    2,
+                    args.width,
+                    args.height,
+                    args.fps,
+                    rotation_deg=macbook_rot,
+                    enabled=macbook_enabled,
+                    device_label="MacBook Camera (Sim)",
+                )
+            )
+        else:
+            detected = detect_macbook_camera()
+            if detected is not None:
+                mb_idx, mb_label = detected
+                cam_specs.append(
+                    CameraSpec(
+                        "macbook",
+                        mb_idx,
+                        args.width,
+                        args.height,
+                        args.fps,
+                        rotation_deg=macbook_rot,
+                        enabled=macbook_enabled,
+                        device_label=mb_label,
+                    )
+                )
     cameras = CameraManager(cam_specs, mock=(args.mock or args.no_cameras))
     # Pre-open cameras on the main thread so macOS AVFoundation auth works cleanly
     cameras.preopen()

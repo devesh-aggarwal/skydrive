@@ -26,6 +26,9 @@
         <button class="seg active" data-step="med"><kbd>2</kbd> MED</button>
         <button class="seg" data-step="coarse"><kbd>3</kbd> COARSE</button>
       </div>
+
+      <button id="btn-macbook-cam" class="action-btn" title="Toggle built-in MacBook camera">MACBOOK CAM: OFF</button>
+      <button id="btn-guide" class="action-btn action-info" title="Show instructions and tips for Skydive">GUIDE</button>
     </div>
 
     <div class="topbar-right">
@@ -39,22 +42,58 @@
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <main class="cameras">
+  <div id="guide-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="guide-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="guide-title">SKYDRIVE — INSTRUCTIONS &amp; TIPS</h2>
+        <button id="btn-guide-close" class="action-btn action-warn">CLOSE</button>
+      </div>
+      <div class="modal-body">
+        <section class="guide-section">
+          <h3>HOW TO DRIVE THE ARM (IK MODE)</h3>
+          <ul>
+            <li><b>XY Plane:</b> <kbd>W</kbd> Forward, <kbd>S</kbd> Back, <kbd>A</kbd> Left, <kbd>D</kbd> Right.</li>
+            <li><b>Height (Z):</b> <kbd>R</kbd> Up, <kbd>F</kbd> Down.</li>
+            <li><b>Wrist Orientation:</b> <kbd>T</kbd> / <kbd>G</kbd> Pitch Up/Down, <kbd>Q</kbd> / <kbd>E</kbd> Roll CW/CCW.</li>
+            <li><b>Gripper:</b> <kbd>J</kbd> / <kbd>K</kbd> incremental Open/Close, <kbd>O</kbd> Full Open, <kbd>C</kbd> Shut.</li>
+            <li><b>Step Size:</b> <kbd>1</kbd> FINE (3 mm), <kbd>2</kbd> MED (9 mm), <kbd>3</kbd> COARSE (22 mm).</li>
+            <li><b>Actions:</b> <kbd>M</kbd> Toggle IK / Joint mode, <kbd>H</kbd> Home, <kbd>P</kbd> Park, <kbd>X</kbd> Stop immediately.</li>
+          </ul>
+        </section>
+
+        <section class="guide-section">
+          <h3>TAP VS. HOLD</h3>
+          <ul>
+            <li><b>Quick Tap:</b> Sends one small, precise nudge at the current step size.</li>
+            <li><b>Press &amp; Hold:</b> Streams smooth continuous motion for the exact duration held, then stops immediately on release with zero coasting.</li>
+          </ul>
+        </section>
+
+        <section class="guide-section">
+          <h3>TIPS FOR SKYDIVE AGENTS</h3>
+          <ul>
+            <li><b>Two-Stage Approach:</b> Use the <b>OVERHEAD</b> camera with <b>COARSE/MED</b> to position the gripper directly above the target first, then switch to <b>HAND-EYE</b> + <b>1 FINE</b> to descend (<kbd>F</kbd>) and grasp.</li>
+            <li><b>Check Motion Status:</b> Wait for the top badge to read <b>SETTLED</b> before judging alignment from the cameras.</li>
+            <li><b>Grasping Sequence:</b> Press <kbd>O</kbd> (Full Open) before descending onto an object, center the object on the Hand-Eye crosshair, then press <kbd>K</kbd> or <kbd>C</kbd> to grip and <kbd>R</kbd> to lift.</li>
+            <li><b>Recovering from Limits:</b> If status shows <b>LIMIT</b> or <b>PITCH LIMIT</b>, retract slightly (<kbd>S</kbd>) or adjust height (<kbd>R</kbd>/<kbd>F</kbd>) to free the wrist joint.</li>
+            <li><b>Extra View:</b> Toggle <b>MACBOOK CAM</b> in the top bar for a third-person side/front view of the workspace.</li>
+            <li><b>Important:</b> Do not press <kbd>Esc</kbd> (reserved by Skydive). Use <kbd>X</kbd> to stop motion and <b>CLOSE</b> to dismiss this guide.</li>
+          </ul>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <main id="cameras-grid" class="cameras">
     <section class="cam-panel">
       <div class="cam-bar">
         <span class="cam-title">OVERHEAD</span>
         <div class="cam-tools">
-          <button id="btn-z-floor" class="mini-btn" title="Toggle optional Z floor at current height">FLOOR: OFF</button>
-          <button id="btn-xy-yaw" class="mini-btn" title="Rotate WASD plane to match overhead view">XY 0&deg;</button>
           <button class="mini-btn" data-rotate="fixed" title="Rotate image 90 deg">ROT</button>
         </div>
       </div>
       <div class="cam-frame">
         <img id="img-fixed" src="/stream/fixed" alt="Overhead camera" />
-        <div class="axis-tag axis-n">W &uarr;</div>
-        <div class="axis-tag axis-s">S &darr;</div>
-        <div class="axis-tag axis-w">A &larr;</div>
-        <div class="axis-tag axis-e">D &rarr;</div>
       </div>
     </section>
 
@@ -71,12 +110,24 @@
         <div id="reticle" class="reticle"></div>
       </div>
     </section>
+
+    <section id="panel-macbook" class="cam-panel hidden">
+      <div class="cam-bar">
+        <span class="cam-title">MACBOOK</span>
+        <div class="cam-tools">
+          <button class="mini-btn" data-rotate="macbook" title="Rotate image 90 deg">ROT</button>
+        </div>
+      </div>
+      <div class="cam-frame">
+        <img id="img-macbook" alt="MacBook camera" />
+      </div>
+    </section>
   </main>
 
   <footer class="dock">
     <div id="controls-ik" class="controls-row">
       <div class="cluster">
-        <div class="cluster-label">XY</div>
+        <div class="cluster-label">XY MOVE</div>
         <div class="wasd-grid">
           <span></span>
           <button class="key-btn" data-key="w"><kbd>W</kbd><span>FWD</span></button>
@@ -88,7 +139,7 @@
       </div>
 
       <div class="cluster">
-        <div class="cluster-label">Z</div>
+        <div class="cluster-label">Z HEIGHT</div>
         <div class="col-grid">
           <button class="key-btn" data-key="r"><kbd>R</kbd><span>UP</span></button>
           <button class="key-btn" data-key="f"><kbd>F</kbd><span>DOWN</span></button>
@@ -112,7 +163,7 @@
       </div>
 
       <div class="cluster">
-        <div class="cluster-label">GRIP</div>
+        <div class="cluster-label">GRIPPER</div>
         <div class="grip-grid">
           <button class="key-btn" data-key="j"><kbd>J</kbd><span>OPEN</span></button>
           <button class="key-btn" data-key="k"><kbd>K</kbd><span>CLOSE</span></button>
@@ -169,11 +220,11 @@
 
     <aside class="telemetry">
       <div class="tele-grid">
-        <div class="tele-cell"><span class="tele-k">X</span><span id="t-x" class="tele-v">0.0</span></div>
-        <div class="tele-cell"><span class="tele-k">Y</span><span id="t-y" class="tele-v">0.0</span></div>
-        <div class="tele-cell"><span class="tele-k">Z</span><span id="t-z" class="tele-v">0.0</span></div>
-        <div class="tele-cell"><span class="tele-k">PITCH</span><span id="t-pitch" class="tele-v">0.0</span></div>
-        <div class="tele-cell"><span class="tele-k">ROLL</span><span id="t-roll" class="tele-v">0.0</span></div>
+        <div class="tele-cell"><span class="tele-k">X</span><span id="t-x" class="tele-v">0mm</span></div>
+        <div class="tele-cell"><span class="tele-k">Y</span><span id="t-y" class="tele-v">0mm</span></div>
+        <div class="tele-cell"><span class="tele-k">Z</span><span id="t-z" class="tele-v">0mm</span></div>
+        <div class="tele-cell"><span class="tele-k">PITCH</span><span id="t-pitch" class="tele-v">0&deg;</span></div>
+        <div class="tele-cell"><span class="tele-k">ROLL</span><span id="t-roll" class="tele-v">0&deg;</span></div>
         <div class="tele-cell"><span class="tele-k">GRIP</span><span id="t-grip" class="tele-v">0%</span></div>
       </div>
       <div class="joint-strip" id="joint-strip">

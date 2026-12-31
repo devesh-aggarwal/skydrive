@@ -1,8 +1,10 @@
-"""Threaded OpenCV camera capture and event-driven MJPEG frame provider for dual views."""
+"""Threaded OpenCV camera capture and event-driven MJPEG frame provider for multi-camera views."""
 
 from __future__ import annotations
 
 import logging
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -13,6 +15,61 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+_MACBOOK_INCLUDE = ("macbook", "facetime")
+_MACBOOK_EXCLUDE = (
+    "display",
+    "monitor",
+    "studio",
+    "desk view",
+    "iphone",
+    "ipad",
+    "continuity",
+    "capture screen",
+    "virtual",
+    "obs",
+)
+
+
+def is_macbook_camera_name(name: str) -> bool:
+    """Return True only for built-in MacBook / FaceTime cameras (never external monitors or Desk View)."""
+    low = name.strip().lower()
+    if not low:
+        return False
+    if any(bad in low for bad in _MACBOOK_EXCLUDE):
+        return False
+    return any(good in low for good in _MACBOOK_INCLUDE)
+
+
+def detect_macbook_camera() -> tuple[int, str] | None:
+    """Detect the OpenCV AVFoundation index of the built-in MacBook camera (never a monitor camera)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        out = (proc.stderr or "") + "\n" + (proc.stdout or "")
+        in_video = False
+        for line in out.splitlines():
+            if "AVFoundation video devices:" in line:
+                in_video = True
+                continue
+            if "AVFoundation audio devices:" in line:
+                break
+            if in_video:
+                m = re.search(r"\[(\d+)\]\s+(.+)$", line)
+                if m:
+                    idx = int(m.group(1))
+                    dev_name = m.group(2).strip()
+                    if is_macbook_camera_name(dev_name):
+                        return idx, dev_name
+    except Exception as exc:
+        logger.debug("ffmpeg AVFoundation camera probe failed: %s", exc)
+    return None
+
 
 @dataclass
 class CameraSpec:
@@ -22,6 +79,8 @@ class CameraSpec:
     height: int = 480
     fps: int = 30
     rotation_deg: int = 0
+    enabled: bool = True
+    device_label: str = ""
 
 
 def _open_capture(spec: CameraSpec) -> cv2.VideoCapture:
@@ -41,10 +100,11 @@ class _CameraWorker:
     def __init__(self, spec: CameraSpec, mock: bool = False) -> None:
         self.spec = spec
         self.mock = mock
+        self.enabled = bool(spec.enabled)
         self.rotation_deg = spec.rotation_deg % 360
         self._cond = threading.Condition()
         self._stop = threading.Event()
-        self._jpeg: bytes = self._make_placeholder("CONNECTING")
+        self._jpeg: bytes = self._make_placeholder("OFF" if not self.enabled else "CONNECTING")
         self._seq: int = 1
         self._ok = False
         self._thread: threading.Thread | None = None
@@ -52,7 +112,7 @@ class _CameraWorker:
 
     def preopen(self) -> None:
         """Open VideoCapture on the main thread (required for macOS AVFoundation auth)."""
-        if self.mock:
+        if self.mock or not self.enabled:
             return
         try:
             cap = _open_capture(self.spec)
@@ -66,6 +126,10 @@ class _CameraWorker:
             logger.warning("Camera preopen error for %s: %s", self.spec.name, exc)
 
     def start(self) -> None:
+        if not self.enabled:
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, name=f"skydrive-cam-{self.spec.name}", daemon=True
@@ -85,6 +149,22 @@ class _CameraWorker:
             except Exception:
                 pass
             self._preopened_cap = None
+        self._ok = False
+
+    def set_enabled(self, enabled: bool) -> bool:
+        want = bool(enabled)
+        if want == self.enabled:
+            if want and (self._thread is None or not self._thread.is_alive()):
+                self.start()
+            return self.enabled
+        self.enabled = want
+        if want:
+            self._publish(self._make_placeholder("CONNECTING"))
+            self.start()
+        else:
+            self.stop()
+            self._publish(self._make_placeholder("OFF"))
+        return self.enabled
 
     def rotate_90(self) -> int:
         with self._cond:
@@ -167,11 +247,20 @@ class _CameraWorker:
                 self._publish(self._make_placeholder("NO SIGNAL / CHECK PERMISSIONS"))
 
         self._ok = True
+        max_w = max(self.spec.width, 640)
         try:
             while not self._stop.is_set():
                 ret, frame = cap.read()
                 if ret and frame is not None:
                     self._ok = True
+                    fh, fw = frame.shape[:2]
+                    if fw > max_w + 160:
+                        scale = max_w / float(fw)
+                        frame = cv2.resize(
+                            frame,
+                            (int(round(fw * scale)), int(round(fh * scale))),
+                            interpolation=cv2.INTER_AREA,
+                        )
                     with self._cond:
                         deg = self.rotation_deg
                     if deg:
@@ -218,8 +307,20 @@ class CameraManager:
         w = self.workers.get(name)
         return w.rotate_90() if w else 0
 
+    def set_enabled(self, name: str, enabled: bool) -> bool:
+        w = self.workers.get(name)
+        if not w:
+            return False
+        return w.set_enabled(enabled)
+
     def status(self) -> dict[str, dict[str, object]]:
         return {
-            name: {"ok": w.ok, "rotation_deg": w.rotation_deg, "index": w.spec.index_or_path}
+            name: {
+                "ok": w.ok,
+                "enabled": w.enabled,
+                "rotation_deg": w.rotation_deg,
+                "index": w.spec.index_or_path,
+                "label": w.spec.device_label or name,
+            }
             for name, w in self.workers.items()
         }
