@@ -535,10 +535,12 @@ class RobotController:
             err_from_cmd = cmd_q - measured
             at_target = (np.abs(tgt - cmd_q) < 1.0) & (meas_vel < 12.0)
             trim_rate = np.where(at_target, 0.85 * err_from_cmd * dt, 0.0)
-            if pressing_down:
-                # Don't add more downward push into the table (positive shoulder_lift/elbow_flex/wrist_flex)
-                trim_rate[1:4] = np.minimum(trim_rate[1:4], 0.0)
+            prev_trim = trim_q
             trim_q = np.clip(trim_q + trim_rate, -MAX_TRIM_DEG, MAX_TRIM_DEG)
+            if pressing_down:
+                # Never wind positive (downward) trim into a surface, but always allow
+                # stale negative (upward) gravity trim to unwind back to zero!
+                trim_q[1:4] = np.minimum(trim_q[1:4], np.maximum(prev_trim[1:4], 0.0))
 
             goal = cmd_q + trim_q
             goal = np.clip(goal, measured - MAX_LEAD_DEG, measured + MAX_LEAD_DEG)
@@ -653,11 +655,18 @@ class RobotController:
                 rx, ry = self._rotate_xy(dx * preset["xyz_m"], dy * preset["xyz_m"])
                 rz = dz * preset["xyz_m"]
 
-                # Physical contact guard: if arm is stationary and target Z is already >15mm below
-                # measured Z, refuse further downward push so servos don't grind into the desk.
+                # Physical contact guard: only trigger when the actual servo goal (cmd_q + trim_q)
+                # is genuinely pushing downward (>10mm below measured Z) AND the arm has stopped moving.
+                goal_q = np.clip(
+                    self.cmd_q + self.trim_q,
+                    self.present_q - MAX_LEAD_DEG,
+                    self.present_q + MAX_LEAD_DEG,
+                )
+                push_m = meas_ee["z"] - self.kin.ee_state(goal_q[:5])["z"]
                 if (
                     rz < 0.0
                     and not self.cfg.mock
+                    and push_m > 0.010
                     and float(np.max(self._meas_vel_deg_s[:5])) < 6.0
                     and (meas_ee["z"] - cur_ee["z"]) > 0.015
                 ):
@@ -1039,6 +1048,12 @@ class RobotController:
                 + (tgt_ee["y"] - cur_ee["y"]) ** 2
                 + (tgt_ee["z"] - cur_ee["z"]) ** 2
             ) * 1000.0
+            goal_q = np.clip(
+                self.cmd_q + self.trim_q,
+                self.present_q - MAX_LEAD_DEG,
+                self.present_q + MAX_LEAD_DEG,
+            )
+            push_mm = (cur_ee["z"] - self.kin.ee_state(goal_q[:5])["z"]) * 1000.0
             moving = bool(self.torque_enabled and (max_err_deg > 1.8 or tip_err_mm > 3.5 or grip_err > 3.0))
             return {
                 "connected": self.connected,
@@ -1053,6 +1068,7 @@ class RobotController:
                 "moving": moving,
                 "max_err_deg": round(max_err_deg, 1),
                 "tip_err_mm": round(tip_err_mm, 1),
+                "push_mm": round(push_mm, 1),
                 "control_hz": round(self._actual_hz, 1),
                 "tick_ms": round(self._last_tick_ms, 1),
                 "last_action": self.last_action,
@@ -1076,4 +1092,5 @@ class RobotController:
                 "target_joints": {j: round(float(self.target_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
                 "cmd_joints": {j: round(float(self.cmd_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
                 "trim_joints": {j: round(float(self.trim_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
+                "goal_joints": {j: round(float(goal_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
             }

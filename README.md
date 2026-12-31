@@ -120,7 +120,7 @@ Every control works via **keyboard tap/hold** or **clicking/holding the on-scree
 | `W` / `S` | Move Forward / Back (`+X` / `-X`) | `shoulder_lift` `+` / `-` |
 | `A` / `D` | Move Left / Right (`+Y` / `-Y`) | `shoulder_pan` `+` / `-` |
 | `R` / `F` | Move Up / Down (`+Z` / `-Z`) | `elbow_flex` `+` / `-` |
-| `Q` / `E` | Rotate Gripper CCW / CW (`wrist_roll`) | `wrist_roll` `-` / `+` |
+| `Q` / `E` | Rotate Gripper CW / CCW (`wrist_roll`) | `wrist_roll` `-` / `+` |
 | `T` / `G` | Tilt Gripper Pitch Up / Down | `wrist_flex` `+` / `-` |
 | `J` / `K` | Open / Close Gripper (step) | `gripper` `+` / `-` |
 | `O` / `C` | Full Open (85%) / Shut (5%) | — |

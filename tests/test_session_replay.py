@@ -257,9 +257,33 @@ def test_edge_slide_at_physical_reach_boundary() -> None:
     )
 
 
+def test_stale_upward_trim_does_not_false_trigger_contact() -> None:
+    """Replays session-135339 line 23: stale negative (upward) trim must unwind on F DOWN, never deadlocking on CONTACT."""
+    q_meas = np.array([-30.0, 22.0, -5.0, 26.0, 0.0, 50.0], dtype=np.float64)
+    rc, bus = _make_hw_controller(q_meas, table_z_m=-0.025)
+    # Simulate stale upward gravity trim built up while hovering, plus cmd_q ~18mm below measured
+    rc.trim_q = np.array([0.0, -3.5, -1.5, 0.0, 0.0, 0.0], dtype=np.float64)
+    ee0 = rc.kin.ee_state(q_meas[:5])
+    rc.apply_ik_step(dz=-1.0, label="F DOWN")
+    rc.apply_ik_step(dz=-1.0, label="F DOWN")
+    # Set cmd_q = target_q while measured is still at q_meas (so goal = cmd_q + trim_q is NOT pushing down!)
+    rc.cmd_q = rc.target_q.copy()
+    rc.cmd_ee = rc.target_ee.copy()
+    rc._meas_vel_deg_s[:] = 0.0
+
+    # Next F DOWN must NOT false-trigger CONTACT, and ticks must unwind the stale upward trim & descend!
+    rc.apply_ik_step(dz=-1.0, label="F DOWN")
+    assert rc.status_msg != "CONTACT", f"False CONTACT triggered while goal was held up by stale trim! ({rc.status_msg})"
+    _run_ticks(rc, bus, 60)
+    ee1 = rc.kin.ee_state(rc.present_q[:5])
+    assert ee1["z"] < ee0["z"] - 0.015, f"Arm failed to descend after stale upward trim: z={ee0['z']*1000:.1f}->{ee1['z']*1000:.1f}mm"
+
+
 if __name__ == "__main__":
     test_pen_descent_reaches_below_zero_and_triggers_contact()
     print("test_pen_descent_reaches_below_zero_and_triggers_contact: PASS")
+    test_stale_upward_trim_does_not_false_trigger_contact()
+    print("test_stale_upward_trim_does_not_false_trigger_contact: PASS")
     test_hold_w_from_parked_pose_no_lagging()
     print("test_hold_w_from_parked_pose_no_lagging: PASS")
     test_instant_direction_reversal_after_held_key()

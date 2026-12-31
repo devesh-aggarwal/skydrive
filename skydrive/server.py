@@ -250,6 +250,8 @@ def create_app(
                     "post_tgt_q": post_state["target_joints"],
                     "cmd_q": post_state["cmd_joints"],
                     "trim_q": post_state["trim_joints"],
+                    "goal_q": post_state["goal_joints"],
+                    "push_mm": post_state["push_mm"],
                     "max_err_deg": post_state["max_err_deg"],
                 },
             )
