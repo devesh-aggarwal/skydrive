@@ -178,6 +178,72 @@ def test_white_vs_black_strikes_no_z_ratcheting() -> None:
             rc._thread.join(timeout=2.0)
 
 
+def test_never_drags_laterally_from_low_pose_and_no_piano_park_dive() -> None:
+    """Replays session-20261231-202659: starting at z=-28mm and playing F4 must lift STRAIGHT UP first,
+    never dragging sideways through keys, and park()/disconnect() in Piano Mode must never dive into keys."""
+    rc, bus = _make_sim_piano_rc()
+    # Set exact low pose from session-20261231-202659: q=(3.2, -91.2, 79.3, 74.9), z ~ -28mm
+    q_low = np.array([3.2, -91.2, 79.3, 74.9, 0.0, 20.9], dtype=np.float64)
+    bus.q = q_low.copy()
+    bus.goal = q_low.copy()
+    rc.present_q = q_low.copy()
+    rc._prev_measured_q = q_low.copy()
+    rc.target_q = q_low.copy()
+    rc.cmd_q = q_low.copy()
+    rc.cmd_ee = rc.kin.ee_state(q_low[:5])
+    rc.target_ee = rc.cmd_ee.copy()
+    rc._locked_z_m = float(rc.target_ee["z"])
+
+    # 1) park() in Piano Mode must refuse to dive into keys
+    rc.park()
+    assert rc.status_msg == "PARK DISABLED IN PIANO", f"Expected park disabled, got {rc.status_msg}"
+    assert np.allclose(rc.target_q[:5], q_low[:5]), "park() moved arm in Piano Mode!"
+
+    # 2) move_to_piano_xyz with lateral shift while low must be rejected
+    ok_goto = rc.move_to_piano_xyz(0.124, -0.132, 0.010)
+    assert not ok_goto and rc.status_msg == "LIFT FIRST (R)", f"Allowed lateral drag from low pose: {rc.status_msg}"
+
+    # 3) play_notes(['F4']) from low pose must lift STRAIGHT UP (keeping XY fixed) before moving laterally
+    rc.piano_cal.c4_xyz = np.array([0.13276, -0.06564, 0.01065])
+    rc.piano_cal.c5_xyz = np.array([0.11249, -0.21998, 0.00960])
+    start_x, start_y = rc.cmd_ee["x"], rc.cmd_ee["y"]
+
+    stop_sim = threading.Event()
+    rc._start_loop()
+
+    def _phys():
+        while not stop_sim.is_set():
+            bus.step_physics(0.01)
+            time.sleep(0.01)
+
+    pt = threading.Thread(target=_phys, daemon=True)
+    pt.start()
+    try:
+        assert rc.play_notes(["F4"], bpm=85.0)
+        # Monitor trajectory during the entire move: whenever z < 0.003 (below hover clearance),
+        # XY must NOT have dragged laterally away from start_x, start_y!
+        t_end = time.monotonic() + 2.5
+        seen_hover = False
+        while time.monotonic() < t_end and rc._piano_playing:
+            ee = rc.kin.ee_state(rc.present_q[:5])
+            if not seen_hover:
+                if ee["z"] >= 0.006:
+                    seen_hover = True
+                else:
+                    lat = float(np.hypot(ee["x"] - start_x, ee["y"] - start_y)) * 1000.0
+                    assert lat < 12.0, f"Dragged laterally ({lat:.1f}mm) while still low (z={ee['z']*1000:.1f}mm)!"
+            time.sleep(0.01)
+        assert seen_hover, "Did not lift to safe hover before playing F4!"
+        print("test_never_drags_laterally_from_low_pose_and_no_piano_park_dive: PASS")
+    finally:
+        stop_sim.set()
+        rc._stop_event.set()
+        rc._wake_event.set()
+        if rc._thread:
+            rc._thread.join(timeout=2.0)
+
+
 if __name__ == "__main__":
     test_wasd_holds_constant_hover_z_under_gravity_droop()
     test_white_vs_black_strikes_no_z_ratcheting()
+    test_never_drags_laterally_from_low_pose_and_no_piano_park_dive()

@@ -24,13 +24,9 @@ logger = logging.getLogger(__name__)
 # Safe neutral hovering pose above the workspace (deg for joints 0..4, 0..100 for gripper)
 HOME_Q = np.array([0.0, -30.0, 30.0, 60.0, 0.0, 50.0], dtype=np.float64)
 
-# Compact, low-center-of-gravity folded rest pose for graceful park before torque-off.
-# Gripper value is ignored on park (current gripper command is preserved).
+# Compact, low-center-of-gravity folded rest pose for graceful park before torque-off
+# (general tabletop mode only; disabled in Piano Mode so the arm never dives into keys).
 PARK_Q = np.array([0.0, -90.0, 90.0, 50.0, 0.0, 50.0], dtype=np.float64)
-
-# Piano-safe compact rest pose: curls wrist_flex to 85 deg so the v2 finger stays retracted
-# well clear of the Steinway fallboard instead of poking forward to x~250mm.
-PIANO_PARK_Q = np.array([0.0, -85.0, 85.0, 85.0, 0.0, 50.0], dtype=np.float64)
 
 STEP_PRESETS: dict[str, dict[str, float]] = {
     "fine": {"xyz_m": 0.003, "pitch_deg": 2.0, "roll_deg": 3.5, "grip": 3.0},
@@ -254,14 +250,17 @@ class RobotController:
             logger.debug("Torque ramp-down skipped: %s", exc)
 
     def park(self) -> None:
-        """Command a smooth move to the compact resting PARK pose (preserving commanded grip)."""
+        """Command a smooth move to the compact resting PARK pose (disabled in Piano Mode for safety)."""
         with self._lock:
             if self._shutting_down or self._faulted:
                 return
             if not self.connected or not self.torque_enabled:
                 self.status_msg = "TORQUE OFF"
                 return
-            park_goal = (PIANO_PARK_Q if self.piano_mode else PARK_Q).copy()
+            if self.piano_mode:
+                self.status_msg = "PARK DISABLED IN PIANO"
+                return
+            park_goal = PARK_Q.copy()
             park_goal[5] = float(self.target_q[5])  # preserve commanded grip squeeze
             self._interp_space = "joint"
             self.target_q = park_goal
@@ -281,10 +280,16 @@ class RobotController:
                 self._shutting_down = True
                 should_park = (
                     self.cfg.park_on_exit
+                    and not self.piano_mode
                     and self.connected
                     and self.torque_enabled
                     and not self._faulted
                     and self._thread is not None
+                )
+                should_ramp = (
+                    self.connected
+                    and self.torque_enabled
+                    and not self._faulted
                 )
                 cur_q = self.present_q.copy()
                 grip_tgt = float(self.target_q[5])
@@ -309,7 +314,7 @@ class RobotController:
                         self._cmd_epoch += 1
                     self._wait_until_settled(lift_q, tol_deg=8.0, timeout_s=2.0)
 
-                park_goal = (PIANO_PARK_Q if self.piano_mode else PARK_Q).copy()
+                park_goal = PARK_Q.copy()
                 park_goal[5] = grip_tgt
                 with self._lock:
                     self.target_q = park_goal
@@ -330,7 +335,7 @@ class RobotController:
                 self._thread = None
 
             if self._robot is not None:
-                if should_park:
+                if should_park or should_ramp:
                     self._ramp_down_torque()
                 try:
                     self._robot.disconnect()
@@ -525,6 +530,9 @@ class RobotController:
 
         if pending_p is not None and not self.cfg.mock and self._robot is not None:
             try:
+                torque_cap = 450 if self.piano_mode else 1000
+                for motor in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex"):
+                    self._robot.bus.write("Torque_Limit", motor, torque_cap)
                 for motor in ("shoulder_lift", "elbow_flex", "wrist_flex"):
                     self._robot.bus.write("P_Coefficient", motor, int(pending_p))
             except Exception as exc:
@@ -1208,12 +1216,12 @@ class RobotController:
             return False
 
         try:
-            # 1) Fast, stiff downward strike for crisp Steinway hammer velocity & zero glide
+            # 1) Controlled downward strike (capped speed & stiffness for safety)
             with self._lock:
                 self.status_msg = "STRIKING"
                 self.last_action = "STRIKE"
                 self.last_action_ts = time.time()
-                self._command_pose_unlocked(q_down, slew_deg_s=280.0, lin_m_s=0.60, p_coeff=36)
+                self._command_pose_unlocked(q_down, slew_deg_s=190.0, lin_m_s=0.40, p_coeff=26)
             self._wake_event.set()
             self._wait_piano_pose(q_down, tol_deg=3.5, timeout_s=0.32)
             if self._piano_cancel.is_set():
@@ -1271,6 +1279,43 @@ class RobotController:
         self._piano_thread.start()
         return True
 
+    def _ensure_safe_lift_sync(self, safe_z_m: float) -> bool:
+        """If finger is below safe_z_m (e.g. resting on/between keys), lift STRAIGHT UP in Z first.
+
+        Never moves laterally in XY until measured Z clears safe_z_m - 3mm.
+        """
+        with self._lock:
+            cur_q5 = self.present_q[:5].copy()
+            cur_ee = self.kin.ee_state(cur_q5)
+        if cur_ee["z"] >= safe_z_m - 0.004:
+            return True
+        lift_xyz = np.array([cur_ee["x"], cur_ee["y"], safe_z_m + 0.006], dtype=np.float64)
+        lift_pitch = float(np.clip(cur_ee["pitch_deg"], -88.0, -55.0))
+        q_lift = self._solve_piano_pose(lift_xyz, cur_q5, lift_pitch)
+        if q_lift is None:
+            # Fallback: lift straight up with unconstrained pitch (keeps exact X, Y!)
+            res = self.kin.solve_ik_detailed(
+                cur_q5,
+                lift_xyz,
+                target_pitch_deg=None,
+                target_roll_deg=cur_q5[4],
+                accept_pos_m=0.004,
+            )
+            if not (res.converged and res.q_deg[2] >= ELBOW_MIN_CARTESIAN_DEG):
+                with self._lock:
+                    self.status_msg = "LIFT FIRST (R)"
+                return False
+            q_lift = res.q_deg.copy()
+        with self._lock:
+            self.status_msg = "LIFTING CLEAR"
+            self._command_pose_unlocked(q_lift, slew_deg_s=75.0, lin_m_s=0.14, p_coeff=24)
+        self._wake_event.set()
+        ok = self._wait_piano_pose(q_lift, tol_deg=3.0, timeout_s=1.8, tol_z_m=0.005)
+        if not ok:
+            with self._lock:
+                self.status_msg = "LIFT BLOCKED"
+        return ok
+
     def move_to_piano_xyz(
         self,
         x_m: float,
@@ -1278,7 +1323,7 @@ class RobotController:
         z_m: float,
         pitch_deg: float = PIANO_VERTICAL_PITCH_DEG,
     ) -> bool:
-        """Smoothly glide finger tip to exact (x, y, z) hover pose in Piano Mode."""
+        """Smoothly glide finger tip to exact (x, y, z) hover pose in Piano Mode (refuses lateral drag if low)."""
         with self._lock:
             if not self.connected or not self.torque_enabled or self._faulted or self._shutting_down:
                 return False
@@ -1287,7 +1332,12 @@ class RobotController:
             if not self.piano_mode:
                 self.piano_mode = True
                 self.kin.set_tool_offset(PIANO_V2_TOOL_OFFSET_M)
-                self._pending_p_coeff = 28
+                self._pending_p_coeff = 24
+            cur_ee = self.kin.ee_state(self.present_q[:5])
+            lat_dist = math.hypot(float(x_m) - cur_ee["x"], float(y_m) - cur_ee["y"])
+            if cur_ee["z"] < float(z_m) - 0.008 and lat_dist > 0.015:
+                self.status_msg = "LIFT FIRST (R)"
+                return False
             ref_q5 = self.target_q[:5].copy()
         xyz = np.array([float(x_m), float(y_m), float(z_m)], dtype=np.float64)
         q5 = self._solve_piano_pose(xyz, ref_q5, float(pitch_deg))
@@ -1297,7 +1347,7 @@ class RobotController:
             return False
         with self._lock:
             self._locked_z_m = float(z_m)
-            self._command_pose_unlocked(q5, slew_deg_s=140.0, lin_m_s=0.28, p_coeff=28)
+            self._command_pose_unlocked(q5, slew_deg_s=120.0, lin_m_s=0.22, p_coeff=24)
             self.status_msg = "OK"
             self.last_action = "GOTO"
             self.last_action_ts = time.time()
@@ -1335,6 +1385,9 @@ class RobotController:
                     continue
                 key_type = "black" if self.piano_cal.note_is_black(note) else "white"
                 note_depth_m = self.piano_cal.strike_depth_for(key_type) if depth_mm is None else float(depth_mm) / 1000.0
+                # SAFETY: If currently below hover_z (e.g. resting on/between keys), lift STRAIGHT UP first!
+                if not self._ensure_safe_lift_sync(float(hover_xyz[2])):
+                    return
                 with self._lock:
                     ref_q5 = self.target_q[:5].copy()
                 q_hover = self._solve_piano_pose(hover_xyz, ref_q5, PIANO_VERTICAL_PITCH_DEG)
@@ -1348,7 +1401,7 @@ class RobotController:
                     self.status_msg = f"PLAY {note}"
                     self.last_action = f"NOTE {note}"
                     self.last_action_ts = time.time()
-                    self._command_pose_unlocked(q_hover, slew_deg_s=170.0, lin_m_s=0.35, p_coeff=base_p)
+                    self._command_pose_unlocked(q_hover, slew_deg_s=140.0, lin_m_s=0.26, p_coeff=base_p)
                 self._wake_event.set()
                 self._wait_piano_pose(q_hover, tol_deg=2.2, timeout_s=0.9)
                 if self._piano_cancel.is_set():
