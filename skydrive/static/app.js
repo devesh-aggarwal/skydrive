@@ -301,7 +301,7 @@
 
     const motionBadge = document.getElementById("motion-badge");
     const statusText = String(s.status || "");
-    const isFault = /ERR|FAULT/.test(statusText);
+    const isFault = /ERR|FAULT|OVERHEAT/.test(statusText);
     const isWarn = /LIMIT|CONTACT|LAG|FLOOR|LIFT|LOCKED|DISABLED|CALIBRATE|STOPPED|WAIT|TIMEOUT|FULL/.test(statusText);
 
     if (!s.connected) {
@@ -373,6 +373,26 @@
       });
       const mBtn = document.getElementById("btn-melody-play");
       if (mBtn) mBtn.disabled = !calibrated;
+    }
+
+    const tempBadge = document.getElementById("temp-badge");
+    if (tempBadge) {
+      const maxT = Number(s.max_temp_c || 0);
+      if (maxT > 0) {
+        tempBadge.classList.remove("hidden");
+        if (maxT >= 70) {
+          tempBadge.textContent = `OVERHEAT ${maxT}°C`;
+          tempBadge.className = "badge badge-off";
+        } else if (maxT >= 62) {
+          tempBadge.textContent = `HOT ${maxT}°C`;
+          tempBadge.className = "badge badge-moving";
+        } else {
+          tempBadge.textContent = `${maxT}°C`;
+          tempBadge.className = "badge badge-idle";
+        }
+      } else {
+        tempBadge.classList.add("hidden");
+      }
     }
 
     recordingState = s.recording || { enabled: false, active: false };

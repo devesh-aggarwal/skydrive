@@ -162,6 +162,12 @@ class RobotController:
         self._piano_notes_played: int = 0
         self._piano_last_error: str = ""
         self._freeze_trim: bool = False
+        self._cool_parked: bool = False
+        self._pending_cool_park: bool | None = None
+        self._last_diag_ts: float = 0.0
+        self._servo_temps: dict[str, int] = {}
+        self._servo_hw_status: dict[str, int] = {}
+        self._max_temp_c: int = 0
 
     def connect(self) -> None:
         self._shutting_down = False
@@ -329,7 +335,14 @@ class RobotController:
                 self._locked_z_m = float(self.target_ee["z"])
                 self._cmd_epoch += 1
             self._wake_event.set()
-            self._wait_until_settled(park_goal, tol_deg=6.0, timeout_s=6.0)
+            settled = self._wait_until_settled(park_goal, tol_deg=6.0, timeout_s=6.0)
+            # Cool-park: once safely behind the base, relax arm torque so shoulder_lift never cooks
+            # while resting between melodies (gripper stays energized in Piano Mode so finger stays clamped!)
+            with self._lock:
+                cur_ee2 = self.kin.ee_state(self.present_q[:5])
+                if settled and cur_ee2["x"] < -0.08 and self.present_q[1] < -70.0 and not self._shutting_down:
+                    self._pending_cool_park = True
+            self._wake_event.set()
         finally:
             with self._lock:
                 self._parking = False
@@ -544,10 +557,13 @@ class RobotController:
             if self._faulted and pending_torque is None:
                 return
             self._pending_torque = None
+            pending_cool = self._pending_cool_park
+            self._pending_cool_park = None
             epoch = self._cmd_epoch
             pending_p = self._pending_p_coeff
             self._pending_p_coeff = None
             torque = self.torque_enabled
+            cool_parked = self._cool_parked
             piano_mode_now = self.piano_mode
             tgt = self.target_q.copy()
             tgt_ee = self.target_ee.copy()
@@ -590,6 +606,7 @@ class RobotController:
             ee = self.kin.ee_state(cur[:5])
             with self._lock:
                 self.torque_enabled = torque
+                self._cool_parked = False
                 self.present_q = cur.copy()
                 self._prev_measured_q = cur.copy()
                 self._meas_vel_deg_s = np.zeros(6, dtype=np.float64)
@@ -605,7 +622,56 @@ class RobotController:
                 self.status_msg = ("PIANO MODE" if piano_mode_now else "LIVE") if torque else "TORQUE OFF"
             return
 
-        if pending_p is not None and not self.cfg.mock and self._robot is not None:
+        # Apply cool-park / wake-from-cool-park exclusively on the control thread
+        if pending_cool is not None and not self.cfg.mock and self._robot is not None and torque:
+            try:
+                pos = self._robot.bus.sync_read("Present_Position", num_retry=2)
+                measured_now = np.array([float(pos[j]) for j in ALL_JOINTS], dtype=np.float64)
+                if pending_cool:
+                    self._ramp_down_torque()
+                    self._robot.bus.disable_torque(list(ARM_JOINTS))
+                    cool_parked = True
+                else:
+                    self._restore_torque_limits(self._robot, piano_mode=piano_mode_now)
+                    goal_now = measured_now.copy()
+                    if piano_mode_now:
+                        goal_now[5] = float(tgt[5])
+                    self._robot.bus.sync_write(
+                        "Goal_Position", {j: float(goal_now[i]) for i, j in enumerate(ALL_JOINTS)}
+                    )
+                    self._robot.bus.enable_torque(list(ARM_JOINTS))
+                    cool_parked = False
+                cur = measured_now
+                cmd_q = cur.copy()
+                new_tgt = cur.copy()
+                if piano_mode_now:
+                    cmd_q[5] = float(tgt[5])
+                    new_tgt[5] = float(tgt[5])
+                ee = self.kin.ee_state(cur[:5])
+                with self._lock:
+                    self._cool_parked = cool_parked
+                    self.present_q = cur.copy()
+                    self._prev_measured_q = cur.copy()
+                    self.target_q = new_tgt.copy()
+                    self.cmd_q = cmd_q.copy()
+                    self.trim_q = np.zeros(6, dtype=np.float64)
+                    self._last_written_goal_q = None
+                    self.cmd_ee = ee.copy()
+                    self.target_ee = ee.copy()
+                    self._locked_z_m = float(ee["z"])
+                    self._vel_ramp = 0.0
+                    self.status_msg = "PARKED (COOL)" if cool_parked else ("PIANO MODE" if piano_mode_now else "LIVE")
+                return
+            except Exception as exc:
+                logger.warning("Cool-park transition failed: %s", exc)
+        elif pending_cool is not None and self.cfg.mock:
+            with self._lock:
+                self._cool_parked = bool(pending_cool)
+                if pending_cool:
+                    self.status_msg = "PARKED (COOL)"
+            cool_parked = bool(pending_cool)
+
+        if pending_p is not None and not self.cfg.mock and self._robot is not None and not cool_parked:
             try:
                 for motor in ARM_JOINTS:
                     limit = PIANO_TORQUE_LIMITS[motor] if piano_mode_now else 1000
@@ -648,7 +714,34 @@ class RobotController:
         meas_vel = np.abs(signed_vel)
         alpha_v = min(1.0, dt / 0.08)
 
-        if torque:
+        # Low-rate (0.5 Hz) thermal & hardware-status check — <1ms every 160 ticks, zero latency impact
+        now_diag = time.monotonic()
+        if now_diag - self._last_diag_ts >= 2.0:
+            self._last_diag_ts = now_diag
+            try:
+                temps_raw = self._robot.bus.sync_read("Present_Temperature", list(ARM_JOINTS), num_retry=1)
+                status_raw = self._robot.bus.sync_read("Status", list(ARM_JOINTS), num_retry=1)
+                temps = {m: int(temps_raw[m]) for m in ARM_JOINTS if m in temps_raw}
+                hws = {m: int(status_raw[m]) for m in ARM_JOINTS if m in status_raw}
+                max_t = max(temps.values()) if temps else 0
+                overheat_motor = next(
+                    (m for m in ARM_JOINTS if (hws.get(m, 0) & 0x04) or temps.get(m, 0) >= 70),
+                    None,
+                )
+                with self._lock:
+                    self._servo_temps = temps
+                    self._servo_hw_status = hws
+                    self._max_temp_c = max_t
+                    if overheat_motor is not None:
+                        self._piano_cancel.set()
+                        self._piano_queue.clear()
+                        msg = f"OVERHEAT: {overheat_motor} {temps.get(overheat_motor, 0)}C"
+                        self.status_msg = msg
+                        self._piano_last_error = msg
+            except Exception:
+                pass
+
+        if torque and not cool_parked:
             cmd_q, cmd_ee, next_ramp, reconciled = self._advance_setpoint(
                 cmd_q, cmd_ee, tgt, tgt_ee, interp_space, max_step, dt, measured
             )
@@ -1285,8 +1378,30 @@ class RobotController:
         )
         return q5
 
+    def _wake_from_cool_park_sync(self) -> bool:
+        """Re-energize arm joints cleanly if resting in cool-park before unfolding."""
+        with self._lock:
+            if not self._cool_parked:
+                return True
+            if self._max_temp_c >= 70:
+                self.status_msg = f"OVERHEAT: {self._max_temp_c}C (COOLING)"
+                self._piano_last_error = self.status_msg
+                return False
+            self._pending_cool_park = False
+        self._wake_event.set()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not self._piano_cancel.is_set():
+            with self._lock:
+                if not self._cool_parked:
+                    return True
+            time.sleep(0.015)
+        with self._lock:
+            return not self._cool_parked
+
     def _ensure_unfolded_sync(self, target_q5: np.ndarray) -> bool:
         """If arm is parked/folded-back behind base, safely unfold through q_mid to target_q5 (max X <= 185mm)."""
+        if not self._wake_from_cool_park_sync():
+            return False
         with self._lock:
             cur_q5 = self.present_q[:5].copy()
             cur_ee = self.kin.ee_state(cur_q5)
@@ -1814,6 +1929,10 @@ class RobotController:
                 "piano_current_note": self._piano_current_note,
                 "piano_notes_played": self._piano_notes_played,
                 "piano_last_error": self._piano_last_error,
+                "cool_parked": self._cool_parked,
+                "max_temp_c": self._max_temp_c,
+                "servo_temps": dict(self._servo_temps),
+                "servo_hw_status": dict(self._servo_hw_status),
                 "piano_cal": self.piano_cal.to_dict(),
                 "ee": {
                     "x_mm": round(cur_ee["x"] * 1000.0, 1),
