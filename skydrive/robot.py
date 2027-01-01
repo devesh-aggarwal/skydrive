@@ -56,6 +56,19 @@ GOAL_WRITE_DEADBAND_DEG = 0.20
 # during Cartesian IK so the arm never flips branches and stalls.
 ELBOW_MIN_CARTESIAN_DEG = -76.0
 
+# Per-joint Piano Mode Torque_Limit caps (0..1000):
+# - Lateral joints (shoulder_pan, wrist_roll) capped at 450 to protect keys from sideways drag.
+# - Pitch-plane lifting joints (shoulder_lift, elbow_flex, wrist_flex) set to 850/850/700 so the
+#   arm always has ample torque to lift cleanly against gravity on every strike rebound!
+PIANO_TORQUE_LIMITS: dict[str, int] = {
+    "shoulder_pan": 450,
+    "shoulder_lift": 850,
+    "elbow_flex": 850,
+    "wrist_flex": 700,
+    "wrist_roll": 450,
+    "gripper": 500,
+}
+
 
 def _sync_slew(cmd_q: np.ndarray, tgt_q: np.ndarray, max_step: np.ndarray) -> np.ndarray:
     """Proportionally slew all 5 arm joints so they start and finish together (no mid-move dip)."""
@@ -226,10 +239,9 @@ class RobotController:
     @staticmethod
     def _restore_torque_limits(robot: Any, piano_mode: bool = False) -> None:
         try:
-            arm_cap = 450 if piano_mode else 1000
             p_val = 28 if piano_mode else 16
             for motor in ALL_JOINTS:
-                limit = 500 if motor == "gripper" else arm_cap
+                limit = PIANO_TORQUE_LIMITS[motor] if piano_mode else (500 if motor == "gripper" else 1000)
                 robot.bus.write("Torque_Limit", motor, limit)
             for motor in ("shoulder_lift", "elbow_flex", "wrist_flex"):
                 robot.bus.write("P_Coefficient", motor, p_val)
@@ -256,15 +268,15 @@ class RobotController:
         return False
 
     def _ramp_down_torque(self) -> None:
-        """Monotonically step down Torque_Limit (never exceeding active cap) before disabling torque."""
+        """Monotonically step down Torque_Limit (never exceeding active per-joint cap) before disabling torque."""
         if self.cfg.mock or self._robot is None:
             return
-        cap = 450 if self.piano_mode else 1000
-        levels = tuple(lv for lv in (650, 400, 220, 120, 50) if lv <= cap)
         try:
-            for level in levels:
+            for level in (650, 400, 220, 120, 50):
                 for motor in ARM_JOINTS:
-                    self._robot.bus.write("Torque_Limit", motor, level)
+                    cap = PIANO_TORQUE_LIMITS[motor] if self.piano_mode else 1000
+                    if level <= cap:
+                        self._robot.bus.write("Torque_Limit", motor, level)
                 time.sleep(0.12)
         except Exception as exc:
             logger.debug("Torque ramp-down skipped: %s", exc)
@@ -588,9 +600,9 @@ class RobotController:
 
         if pending_p is not None and not self.cfg.mock and self._robot is not None:
             try:
-                torque_cap = 450 if piano_mode_now else 1000
                 for motor in ARM_JOINTS:
-                    self._robot.bus.write("Torque_Limit", motor, torque_cap)
+                    limit = PIANO_TORQUE_LIMITS[motor] if piano_mode_now else 1000
+                    self._robot.bus.write("Torque_Limit", motor, limit)
                 for motor in ("shoulder_lift", "elbow_flex", "wrist_flex"):
                     self._robot.bus.write("P_Coefficient", motor, int(pending_p))
             except Exception as exc:
