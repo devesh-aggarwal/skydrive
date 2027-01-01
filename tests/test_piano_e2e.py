@@ -178,10 +178,23 @@ def test_white_vs_black_strikes_no_z_ratcheting() -> None:
             rc._thread.join(timeout=2.0)
 
 
-def test_never_drags_laterally_from_low_pose_and_no_piano_park_dive() -> None:
-    """Replays session-20261231-202659: starting at z=-28mm and playing F4 must lift STRAIGHT UP first,
-    never dragging sideways through keys, and park()/disconnect() in Piano Mode must never dive into keys."""
+def test_never_drags_laterally_from_low_pose_and_safe_retract_park() -> None:
+    """Replays session-20261231-202659 & Opus/Astra P0 cases:
+    - Manual WASD while low is rejected (only R UP allowed)
+    - Gripper is locked in Piano Mode
+    - Stale 5 deg pan lead in cmd_q does NOT cause lateral excursion during lift
+    - STOP mid-strike followed by strike refuses instead of ratcheting deeper
+    - Retract-park lifts up first and folds all the way back (x~55mm, z~379mm)
+    """
+    from pathlib import Path
+    import tempfile
+    from skydrive.cameras import CameraManager, CameraSpec
+    from skydrive.recorder import SessionRecorder
+
     rc, bus = _make_sim_piano_rc()
+    rc.piano_cal.c4_xyz = np.array([0.13276, -0.06564, 0.01065])
+    rc.piano_cal.c5_xyz = np.array([0.11249, -0.21998, 0.00960])
+
     # Set exact low pose from session-20261231-202659: q=(3.2, -91.2, 79.3, 74.9), z ~ -28mm
     q_low = np.array([3.2, -91.2, 79.3, 74.9, 0.0, 20.9], dtype=np.float64)
     bus.q = q_low.copy()
@@ -189,24 +202,33 @@ def test_never_drags_laterally_from_low_pose_and_no_piano_park_dive() -> None:
     rc.present_q = q_low.copy()
     rc._prev_measured_q = q_low.copy()
     rc.target_q = q_low.copy()
+    # Inject Astra's P0.1 stale 5-deg pan lead in cmd_q!
     rc.cmd_q = q_low.copy()
-    rc.cmd_ee = rc.kin.ee_state(q_low[:5])
-    rc.target_ee = rc.cmd_ee.copy()
+    rc.cmd_q[0] += 5.0
+    rc.cmd_ee = rc.kin.ee_state(rc.cmd_q[:5])
+    rc.target_ee = rc.kin.ee_state(q_low[:5])
     rc._locked_z_m = float(rc.target_ee["z"])
 
-    # 1) park() in Piano Mode must refuse to dive into keys
-    rc.park()
-    assert rc.status_msg == "PARK DISABLED IN PIANO", f"Expected park disabled, got {rc.status_msg}"
-    assert np.allclose(rc.target_q[:5], q_low[:5]), "park() moved arm in Piano Mode!"
+    # 1) Gripper locked in Piano Mode
+    rc.set_gripper(85.0, label="O FULL")
+    assert rc.status_msg == "GRIP LOCKED (PIANO)" and rc.target_q[5] == 20.9
+    rc.apply_ik_step(dgrip=1.0, label="J OPEN")
+    assert rc.status_msg == "GRIP LOCKED (PIANO)" and rc.target_q[5] == 20.9
 
-    # 2) move_to_piano_xyz with lateral shift while low must be rejected
-    ok_goto = rc.move_to_piano_xyz(0.124, -0.132, 0.010)
-    assert not ok_goto and rc.status_msg == "LIFT FIRST (R)", f"Allowed lateral drag from low pose: {rc.status_msg}"
+    # 2) Manual lateral WASD while low MUST be rejected (LIFT FIRST (R))
+    rc.apply_ik_step(dy=-1.0, label="D RIGHT")
+    assert rc.status_msg == "LIFT FIRST (R)", f"Allowed manual D while low: {rc.status_msg}"
 
-    # 3) play_notes(['F4']) from low pose must lift STRAIGHT UP (keeping XY fixed) before moving laterally
-    rc.piano_cal.c4_xyz = np.array([0.13276, -0.06564, 0.01065])
-    rc.piano_cal.c5_xyz = np.array([0.11249, -0.21998, 0.00960])
-    start_x, start_y = rc.cmd_ee["x"], rc.cmd_ee["y"]
+    # 3) move_to_piano_xyz with low-to-low sideways drag MUST be rejected
+    ok_goto = rc.move_to_piano_xyz(0.124, -0.132, -0.015)
+    assert not ok_goto and rc.status_msg in ("LIFT FIRST (R)", "Z BELOW HOVER"), f"Allowed low goto: {rc.status_msg}"
+
+    # 4) Standalone strike while low MUST be rejected (prevents STOP+strike ratcheting to -66mm!)
+    assert not rc._execute_strike_sync(0.025, hold_s=0.05) and rc.status_msg == "LIFT FIRST (R)"
+
+    # 5) play_notes(['F4']) from low pose WITH stale 5-deg cmd_q lead must lift STRAIGHT UP (<3mm XY drift!)
+    start_ee = rc.kin.ee_state(q_low[:5])
+    start_x, start_y = start_ee["x"], start_ee["y"]
 
     stop_sim = threading.Event()
     rc._start_loop()
@@ -220,21 +242,34 @@ def test_never_drags_laterally_from_low_pose_and_no_piano_park_dive() -> None:
     pt.start()
     try:
         assert rc.play_notes(["F4"], bpm=85.0)
-        # Monitor trajectory during the entire move: whenever z < 0.003 (below hover clearance),
-        # XY must NOT have dragged laterally away from start_x, start_y!
-        t_end = time.monotonic() + 2.5
+        # Mode toggle while playing must be refused
+        time.sleep(0.05)
+        if rc._piano_playing:
+            rc.set_piano_mode(False)
+            assert rc.piano_mode is True, "Allowed Piano Mode toggle mid-playback!"
+        t_end = time.monotonic() + 3.0
         seen_hover = False
         while time.monotonic() < t_end and rc._piano_playing:
             ee = rc.kin.ee_state(rc.present_q[:5])
             if not seen_hover:
-                if ee["z"] >= 0.006:
+                if ee["z"] >= 0.008:
                     seen_hover = True
                 else:
                     lat = float(np.hypot(ee["x"] - start_x, ee["y"] - start_y)) * 1000.0
-                    assert lat < 12.0, f"Dragged laterally ({lat:.1f}mm) while still low (z={ee['z']*1000:.1f}mm)!"
+                    assert lat < 3.5, f"Dragged laterally ({lat:.1f}mm) while still low (z={ee['z']*1000:.1f}mm)!"
             time.sleep(0.01)
         assert seen_hover, "Did not lift to safe hover before playing F4!"
-        print("test_never_drags_laterally_from_low_pose_and_no_piano_park_dive: PASS")
+
+        # 6) Safe retracted-back park: lifts up and folds all the way back (x < 90mm, z > 300mm)
+        rc.park()
+        t_p = time.monotonic() + 5.5
+        while time.monotonic() < t_p:
+            ee_p = rc.kin.ee_state(rc.present_q[:5])
+            if ee_p["z"] > 0.30 and ee_p["x"] < 0.09:
+                break
+            time.sleep(0.02)
+        ee_p = rc.kin.ee_state(rc.present_q[:5])
+        assert ee_p["z"] > 0.30 and ee_p["x"] < 0.09, f"Park did not retract high & back: {ee_p}"
     finally:
         stop_sim.set()
         rc._stop_event.set()
@@ -242,8 +277,24 @@ def test_never_drags_laterally_from_low_pose_and_no_piano_park_dive() -> None:
         if rc._thread:
             rc._thread.join(timeout=2.0)
 
+    # 7) Recorder finalize(keep=False) is idempotent and moves to _trash/ ONCE
+    with tempfile.TemporaryDirectory() as td:
+        rec_root = Path(td) / "recordings"
+        cams = CameraManager([CameraSpec("fixed", 0)], mock=True)
+        rec = SessionRecorder(rc, cams, recordings_dir=rec_root, fps=10.0)
+        rec.start()
+        time.sleep(0.1)
+        orig_name = rec.session_dir.name
+        rec.finalize(keep=False)
+        first_dest = rec.session_dir
+        rec.finalize(keep=False)  # second call must be a no-op!
+        assert rec.session_dir == first_dest
+        assert first_dest == rec_root / "_trash" / orig_name and first_dest.exists()
+
+    print("test_never_drags_laterally_from_low_pose_and_safe_retract_park: PASS")
+
 
 if __name__ == "__main__":
     test_wasd_holds_constant_hover_z_under_gravity_droop()
     test_white_vs_black_strikes_no_z_ratcheting()
-    test_never_drags_laterally_from_low_pose_and_no_piano_park_dive()
+    test_never_drags_laterally_from_low_pose_and_safe_retract_park()

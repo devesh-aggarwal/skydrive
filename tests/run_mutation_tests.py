@@ -78,7 +78,7 @@ MUTANTS = [
 
     # --- robot.py: gripper preservation & release_hold & xy_yaw ---
     ("robot_park_drops_grip", "skydrive/robot.py",
-     "park_goal[5] = float(self.target_q[5])",
+     "park_goal[5] = grip_tgt",
      "park_goal[5] = 50.0"),
     ("robot_moving_ignores_grip", "skydrive/robot.py",
      "and (arm_cmd_rem > 0.35 or grip_cmd_rem > 1.5 or arm_vel > 3.5 or grip_vel > 10.0)",

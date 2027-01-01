@@ -302,7 +302,7 @@
     const motionBadge = document.getElementById("motion-badge");
     const statusText = String(s.status || "");
     const isFault = /ERR|FAULT/.test(statusText);
-    const isWarn = /LIMIT|CONTACT|LAG|FLOOR/.test(statusText);
+    const isWarn = /LIMIT|CONTACT|LAG|FLOOR|LIFT|LOCKED|DISABLED|CALIBRATE|STOPPED|WAIT/.test(statusText);
 
     if (!s.connected) {
       motionBadge.textContent = isFault ? statusText : "OFFLINE";
@@ -379,13 +379,20 @@
 
   // Keyboard bindings (intentionally avoids Esc — reserved by OpenAI Skydive)
   window.addEventListener("keydown", (ev) => {
-    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) {
+      stopAllHolds();
+      return;
+    }
     if (ev.repeat) return;
     const k = ev.key.toLowerCase();
+    if (k === "x") { triggerStop(); return; }
+    // Suppress all other motion shortcuts while a modal (Quit / Guide) is open
+    const quitOpen = !document.getElementById("quit-modal").classList.contains("hidden");
+    const guideOpen = !document.getElementById("guide-modal").classList.contains("hidden");
+    if (quitOpen || guideOpen) return;
     if (k === "1") { send({ cmd: "set_step_level", level: "fine" }); return; }
     if (k === "2") { send({ cmd: "set_step_level", level: "med" }); return; }
     if (k === "p") { triggerPark(); return; }
-    if (k === "x") { triggerStop(); return; }
     if (ev.code === "Space" && pianoMode) {
       ev.preventDefault();
       stopAllHolds();
@@ -430,6 +437,7 @@
   document.querySelectorAll(".key-btn[data-key]").forEach((btn) => {
     const k = btn.dataset.key;
     btn.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
       ev.preventDefault();
       startHold(k);
     });

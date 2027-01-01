@@ -76,7 +76,23 @@ class PianoCalibration:
     def is_calibrated(self) -> bool:
         if self.c4_xyz is None or self.c5_xyz is None:
             return False
-        return float(np.linalg.norm(self.c5_xyz - self.c4_xyz)) >= 0.05
+        if not (np.all(np.isfinite(self.c4_xyz)) and np.all(np.isfinite(self.c5_xyz))):
+            return False
+        horiz_dist = float(np.linalg.norm(self.c5_xyz[:2] - self.c4_xyz[:2]))
+        z_diff = abs(float(self.c5_xyz[2] - self.c4_xyz[2]))
+        return 0.10 <= horiz_dist <= 0.22 and z_diff <= 0.030
+
+    def hover_plane_z(self, x: float, y: float) -> float | None:
+        """Interpolated safe hover Z along the calibrated C4-C5 keyboard line."""
+        if not self.is_calibrated or self.c4_xyz is None or self.c5_xyz is None:
+            return None
+        v = self.c5_xyz - self.c4_xyz
+        denom = float(np.dot(v[:2], v[:2]))
+        if denom < 1e-8:
+            return float(self.c4_xyz[2])
+        t = float(np.dot(np.array([x, y], dtype=np.float64) - self.c4_xyz[:2], v[:2]) / denom)
+        t = float(np.clip(t, 0.0, 1.0))
+        return float(self.c4_xyz[2] + t * v[2])
 
     def note_hover_xyz(self, note: str) -> np.ndarray | None:
         """Return 3D hover position (m) for the given note (e.g. 'E4', 'F#4')."""
@@ -86,6 +102,9 @@ class PianoCalibration:
         if parsed is None:
             return None
         idx_from_c4, is_black = parsed
+        # Restrict to calibrated C4..C5 octave (0..7 white keys) so extrapolation never overshoots workspace
+        if idx_from_c4 < -0.5 or idx_from_c4 > 7.5:
+            return None
         vec = self.c5_xyz - self.c4_xyz
         # t = 0 at C4, t = 1 at C5 (7 white keys)
         t = idx_from_c4 / 7.0
@@ -125,13 +144,25 @@ class PianoCalibration:
     def from_dict(cls, data: dict[str, Any] | None) -> PianoCalibration:
         if not isinstance(data, dict):
             return cls()
-        c4 = data.get("c4_xyz")
-        c5 = data.get("c5_xyz")
-        white_mm = data.get("white_depth_mm", data.get("strike_depth_mm", 36.0))
-        black_mm = data.get("black_depth_mm", 24.0)
-        return cls(
-            c4_xyz=np.asarray(c4, dtype=np.float64) if isinstance(c4, list) and len(c4) == 3 else None,
-            c5_xyz=np.asarray(c5, dtype=np.float64) if isinstance(c5, list) and len(c5) == 3 else None,
-            white_depth_m=float(np.clip(float(white_mm) / 1000.0, 0.010, 0.050)),
-            black_depth_m=float(np.clip(float(black_mm) / 1000.0, 0.008, 0.040)),
-        )
+        def _parse_vec(raw: Any) -> np.ndarray | None:
+            if not isinstance(raw, list) or len(raw) != 3:
+                return None
+            try:
+                arr = np.array([float(v) for v in raw], dtype=np.float64)
+            except (TypeError, ValueError):
+                return None
+            return arr if np.all(np.isfinite(arr)) else None
+
+        c4 = _parse_vec(data.get("c4_xyz"))
+        c5 = _parse_vec(data.get("c5_xyz"))
+        try:
+            white_mm = float(data.get("white_depth_mm", data.get("strike_depth_mm", 36.0)))
+        except (TypeError, ValueError):
+            white_mm = 36.0
+        try:
+            black_mm = float(data.get("black_depth_mm", 24.0))
+        except (TypeError, ValueError):
+            black_mm = 24.0
+        white_m = float(np.clip(white_mm / 1000.0, 0.010, 0.050))
+        black_m = float(np.clip(black_mm / 1000.0, 0.008, min(0.040, white_m)))
+        return cls(c4_xyz=c4, c5_xyz=c5, white_depth_m=white_m, black_depth_m=black_m)

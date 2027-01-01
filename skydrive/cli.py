@@ -242,8 +242,9 @@ def main(argv: list[str] | None = None) -> None:
 
         if recorder.enabled and recorder.session_dir is not None:
             if recorder.decision == "discard":
-                recorder.finalize(keep=False)
-                print("  Recording discarded.\n", flush=True)
+                if not recorder.discarded:
+                    recorder.finalize(keep=False)
+                print(f"  Recording moved to trash: {recorder.session_dir}\n", flush=True)
             elif recorder.decision == "keep":
                 print(f"  Recording kept: {recorder.session_dir}\n", flush=True)
             else:
@@ -262,7 +263,7 @@ def main(argv: list[str] | None = None) -> None:
                         ans = "y"
                     if ans in ("n", "no"):
                         recorder.finalize(keep=False)
-                        print("  Recording discarded.\n", flush=True)
+                        print(f"  Recording moved to trash: {recorder.session_dir}\n", flush=True)
                     else:
                         recorder.finalize(keep=True)
                         print(f"  Recording kept: {recorder.session_dir}\n", flush=True)

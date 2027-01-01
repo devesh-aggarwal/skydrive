@@ -121,13 +121,13 @@ def create_app(
         finally:
             shutdown_event.set()
             _cancel_close_timer()
+            await asyncio.to_thread(robot.disconnect)
             if recorder is not None:
                 if recorder.decision == "discard":
                     recorder.finalize(keep=False)
                 else:
                     recorder.stop()
             cameras.stop()
-            await asyncio.to_thread(robot.disconnect)
             print("  Skydrive stopped.\n", flush=True)
 
     async def index(_request) -> Response:
@@ -145,10 +145,16 @@ def create_app(
 
     async def api_play(request) -> JSONResponse:
         """HTTP endpoint for Skydive / scripts to play a single note or melody."""
+        if not _is_origin_allowed(request.headers.get("origin")):
+            return JSONResponse({"ok": False, "error": "Origin not allowed"}, status_code=403)
         try:
             body = await request.json()
         except Exception:
             return JSONResponse({"ok": False, "error": "Invalid JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "JSON body must be an object"}, status_code=400)
+        if not robot.piano_mode:
+            return JSONResponse({"ok": False, "error": "Enable Piano Mode first"}, status_code=409)
         notes = body.get("notes")
         if isinstance(notes, str):
             notes = [n for n in notes.replace(",", " ").split() if n]
@@ -156,7 +162,7 @@ def create_app(
             return JSONResponse({"ok": False, "error": "Provide 'notes' list or string"}, status_code=400)
         bpm = _finite_float(body.get("bpm", 95.0), 95.0)
         raw_depth = body.get("depth_mm")
-        depth_mm = None if raw_depth is None else _finite_float(raw_depth, 24.0)
+        depth_mm = None if raw_depth is None else _finite_float(raw_depth, 36.0)
         ok = robot.play_notes([str(n) for n in notes[:64]], bpm=bpm, depth_mm=depth_mm)
         return JSONResponse({"ok": ok, "status": robot.status_msg}, headers=NO_CACHE_HEADERS)
 

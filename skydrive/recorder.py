@@ -261,17 +261,28 @@ class SessionRecorder:
                 logger.warning("Failed to write recording metadata: %s", exc)
 
     def finalize(self, keep: bool) -> None:
-        """Stop recording and either keep the session folder or delete it."""
-        self.decision = "keep" if keep else "discard"
-        if not keep:
-            self.discarded = True
+        """Idempotently stop recording and either keep the session folder or move it to recordings/_trash/."""
+        with self._lock:
+            if self.decision is not None and not self.active:
+                return
+            self.decision = "keep" if keep else "discard"
         self.stop()
-        if not keep and self.session_dir is not None and self.session_dir.exists():
+        if not keep and not self.discarded and self.session_dir is not None and self.session_dir.exists():
             try:
-                shutil.rmtree(self.session_dir)
-                logger.info("Recording discarded: %s", self.session_dir)
+                trash_dir = self.recordings_dir / "_trash"
+                trash_dir.mkdir(parents=True, exist_ok=True)
+                dest = trash_dir / self.session_dir.name
+                suffix = 1
+                while dest.exists():
+                    dest = trash_dir / f"{self.session_dir.name}-{suffix}"
+                    suffix += 1
+                shutil.move(str(self.session_dir), str(dest))
+                with self._lock:
+                    self.session_dir = dest
+                    self.discarded = True
+                logger.info("Recording moved to trash: %s", dest)
             except Exception as exc:
-                logger.warning("Failed to delete discarded recording %s: %s", self.session_dir, exc)
+                logger.warning("Failed to move discarded recording %s to trash: %s", self.session_dir, exc)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
