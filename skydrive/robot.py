@@ -697,6 +697,8 @@ class RobotController:
             if self._faulted:
                 self.status_msg = "COMM FAULT"
                 return
+            if self._piano_playing:
+                return
 
             preset = STEP_PRESETS[self.step_level]
             dx = float(np.clip(dx, -1.0, 1.0))
@@ -1152,18 +1154,30 @@ class RobotController:
         self.target_ee = self.kin.ee_state(q5)
         self._cmd_epoch += 1
 
-    def _wait_piano_pose(self, goal_q5: np.ndarray, tol_deg: float = 2.8, timeout_s: float = 0.65) -> bool:
+    def _wait_piano_pose(
+        self,
+        goal_q5: np.ndarray,
+        tol_deg: float = 2.5,
+        timeout_s: float = 0.65,
+        tol_z_m: float | None = None,
+    ) -> bool:
+        goal_ee = self.kin.ee_state(goal_q5)
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline and not self._piano_cancel.is_set() and not self._stop_event.is_set():
             with self._lock:
                 if not self.connected or not self.torque_enabled or self._faulted:
                     return False
-                err = float(np.max(np.abs(self.present_q[:5] - goal_q5)))
+                q_now = self.present_q[:5].copy()
+                err = float(np.max(np.abs(q_now - goal_q5)))
                 cmd_err = float(np.max(np.abs(self.cmd_q[:5] - goal_q5)))
             if err <= tol_deg and cmd_err <= 1.2:
-                return True
+                if tol_z_m is None:
+                    return True
+                cur_ee = self.kin.ee_state(q_now)
+                if abs(cur_ee["z"] - goal_ee["z"]) <= tol_z_m:
+                    return True
             time.sleep(0.012)
-        return not self._piano_cancel.is_set()
+        return False
 
     def _execute_strike_sync(self, depth_m: float, hold_s: float = 0.12, hover_z_override: float | None = None) -> bool:
         """Crisp, high-velocity, strictly vertical keystrike and rebound anchored to _locked_z_m (zero ratcheting)."""
@@ -1207,11 +1221,11 @@ class RobotController:
             if self._piano_cancel.is_set():
                 return False
 
-            # 3) Clean rebound ALL THE WAY back to anchored hover_z (tighter tol + longer timeout so it never exits low!)
+            # 3) Clean rebound ALL THE WAY back to anchored hover_z (tighter tol + Cartesian Z check!)
             with self._lock:
                 self._command_pose_unlocked(q_hover, slew_deg_s=230.0, lin_m_s=0.48, p_coeff=base_p)
             self._wake_event.set()
-            self._wait_piano_pose(q_hover, tol_deg=1.8, timeout_s=0.55)
+            self._wait_piano_pose(q_hover, tol_deg=2.0, timeout_s=0.60, tol_z_m=0.0025)
             with self._lock:
                 self._locked_z_m = float(anchor_z)
                 if self.status_msg == "STRIKING":
@@ -1251,6 +1265,39 @@ class RobotController:
 
         self._piano_thread = threading.Thread(target=_runner, name="skydrive-piano", daemon=True)
         self._piano_thread.start()
+        return True
+
+    def move_to_piano_xyz(
+        self,
+        x_m: float,
+        y_m: float,
+        z_m: float,
+        pitch_deg: float = PIANO_VERTICAL_PITCH_DEG,
+    ) -> bool:
+        """Smoothly glide finger tip to exact (x, y, z) hover pose in Piano Mode."""
+        with self._lock:
+            if not self.connected or not self.torque_enabled or self._faulted or self._shutting_down:
+                return False
+            if self._piano_playing:
+                return False
+            if not self.piano_mode:
+                self.piano_mode = True
+                self.kin.set_tool_offset(PIANO_V2_TOOL_OFFSET_M)
+                self._pending_p_coeff = 28
+            ref_q5 = self.target_q[:5].copy()
+        xyz = np.array([float(x_m), float(y_m), float(z_m)], dtype=np.float64)
+        q5 = self._solve_piano_pose(xyz, ref_q5, float(pitch_deg))
+        if q5 is None:
+            with self._lock:
+                self.status_msg = "REACH LIMIT"
+            return False
+        with self._lock:
+            self._locked_z_m = float(z_m)
+            self._command_pose_unlocked(q5, slew_deg_s=140.0, lin_m_s=0.28, p_coeff=28)
+            self.status_msg = "OK"
+            self.last_action = "GOTO"
+            self.last_action_ts = time.time()
+        self._wake_event.set()
         return True
 
     def strike_key(self, key_type: str = "white", depth_mm: float | None = None, hold_ms: float = 120.0) -> bool:

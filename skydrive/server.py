@@ -251,6 +251,13 @@ def create_app(
             key_type = "black" if str(msg.get("key_type", "white")).lower() == "black" else "white"
             robot.set_strike_depth_mm(_finite_float(msg.get("depth_mm", 32.0), 32.0), key_type=key_type)
             save_settings({"piano_cal": robot.piano_cal.to_dict()})
+        elif cmd == "piano_goto":
+            robot.move_to_piano_xyz(
+                x_m=_finite_float(msg.get("x_m", 0.17)),
+                y_m=_finite_float(msg.get("y_m", 0.0)),
+                z_m=_finite_float(msg.get("z_m", 0.020)),
+                pitch_deg=_finite_float(msg.get("pitch_deg", -85.0), -85.0),
+            )
         elif cmd == "piano_play":
             notes = msg.get("notes")
             if isinstance(notes, str):
