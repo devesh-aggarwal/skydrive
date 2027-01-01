@@ -73,6 +73,12 @@ body {
 .badge-idle { color: var(--muted); border-color: var(--border); }
 .badge-moving { color: #fbbf24; border-color: var(--warn); }
 .badge-settled { color: #4ade80; border-color: #22c55e; }
+.badge-rec {
+  color: #fecaca;
+  border-color: #ef4444;
+  background: #450a0a;
+  font-family: var(--mono);
+}
 
 .status-text {
   color: var(--muted);
@@ -453,6 +459,25 @@ kbd {
   border-radius: 8px;
   overflow: hidden;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.7);
+}
+.modal-card-sm {
+  width: min(500px, 92vw);
+}
+.quit-summary {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #e2e8f0;
+}
+.quit-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+.quit-btn {
+  padding: 10px 16px;
+  font-size: 13px;
 }
 
 .modal-header {

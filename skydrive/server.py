@@ -20,6 +20,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .cameras import CameraManager
+from .recorder import SessionRecorder
 from .robot import RobotController
 from .session_log import SessionLogger
 from .settings import save_settings
@@ -63,6 +64,7 @@ def create_app(
     close_grace_s: float = 1.5,
     on_browser_close: Callable[[], None] | None = None,
     session_logger: SessionLogger | None = None,
+    recorder: SessionRecorder | None = None,
 ) -> Starlette:
     run_id = uuid.uuid4().hex[:10]
     shutdown_event = asyncio.Event()
@@ -111,11 +113,18 @@ def create_app(
         except Exception as exc:
             logger.exception("Robot failed to connect on startup: %s", exc)
             robot.status_msg = f"CONNECT ERR: {exc}"
+        if recorder is not None:
+            recorder.start()
         try:
             yield
         finally:
             shutdown_event.set()
             _cancel_close_timer()
+            if recorder is not None:
+                if recorder.decision == "discard":
+                    recorder.finalize(keep=False)
+                else:
+                    recorder.stop()
             cameras.stop()
             await asyncio.to_thread(robot.disconnect)
             print("  Skydrive stopped.\n", flush=True)
@@ -128,6 +137,7 @@ def create_app(
     async def api_state(_request) -> JSONResponse:
         state = robot.get_state()
         state["cameras"] = cameras.status()
+        state["recording"] = recorder.status() if recorder is not None else {"enabled": False, "active": False}
         state["run_id"] = run_id
         return JSONResponse(state, headers=NO_CACHE_HEADERS)
 
@@ -200,7 +210,13 @@ def create_app(
             robot.release_hold()
         elif cmd == "quit":
             robot.stop_motion()
-            _trigger_shutdown("Quit requested")
+            keep_rec = msg.get("keep_recording")
+            if recorder is not None and isinstance(keep_rec, bool):
+                recorder.finalize(keep=keep_rec)
+                reason = "Quit requested (recording kept)" if keep_rec else "Quit requested (recording discarded)"
+            else:
+                reason = "Quit requested"
+            _trigger_shutdown(reason)
         elif cmd == "set_torque":
             val = msg.get("enabled", True)
             if isinstance(val, bool):
@@ -236,34 +252,37 @@ def create_app(
                 val = robot.set_z_floor(_finite_float(raw_z))
             save_settings({"z_min_m": val})
 
-        if session_logger is not None and pre_state is not None:
+        if session_logger is not None or (recorder is not None and recorder.active):
             post_state = robot.get_state()
-            moved = any(
-                abs(post_state["target_ee"][k] - pre_state["target_ee"][k]) > 0.2
-                for k in ("x_mm", "y_mm", "z_mm", "pitch_deg", "roll_deg", "grip_pct")
-            )
-            session_logger.log_event(
-                "cmd",
-                {
-                    "msg": msg,
-                    "mode": post_state["mode"],
-                    "step": post_state["step_level"],
-                    "xy_yaw": post_state["xy_yaw_deg"],
-                    "z_min_mm": post_state["z_min_mm"],
-                    "status": post_state["status"],
-                    "moved": moved,
-                    "pre_ee": pre_state["ee"],
-                    "pre_tgt": pre_state["target_ee"],
-                    "post_tgt": post_state["target_ee"],
-                    "pre_q": pre_state["joints"],
-                    "post_tgt_q": post_state["target_joints"],
-                    "cmd_q": post_state["cmd_joints"],
-                    "trim_q": post_state["trim_joints"],
-                    "goal_q": post_state["goal_joints"],
-                    "push_mm": post_state["push_mm"],
-                    "max_err_deg": post_state["max_err_deg"],
-                },
-            )
+            if recorder is not None and recorder.active and cmd != "quit":
+                recorder.record_command(msg, post_state)
+            if session_logger is not None and pre_state is not None:
+                moved = any(
+                    abs(post_state["target_ee"][k] - pre_state["target_ee"][k]) > 0.2
+                    for k in ("x_mm", "y_mm", "z_mm", "pitch_deg", "roll_deg", "grip_pct")
+                )
+                session_logger.log_event(
+                    "cmd",
+                    {
+                        "msg": msg,
+                        "mode": post_state["mode"],
+                        "step": post_state["step_level"],
+                        "xy_yaw": post_state["xy_yaw_deg"],
+                        "z_min_mm": post_state["z_min_mm"],
+                        "status": post_state["status"],
+                        "moved": moved,
+                        "pre_ee": pre_state["ee"],
+                        "pre_tgt": pre_state["target_ee"],
+                        "post_tgt": post_state["target_ee"],
+                        "pre_q": pre_state["joints"],
+                        "post_tgt_q": post_state["target_joints"],
+                        "cmd_q": post_state["cmd_joints"],
+                        "trim_q": post_state["trim_joints"],
+                        "goal_q": post_state["goal_joints"],
+                        "push_mm": post_state["push_mm"],
+                        "max_err_deg": post_state["max_err_deg"],
+                    },
+                )
 
     async def ws_endpoint(websocket: WebSocket) -> None:
         nonlocal ui_ever_connected
@@ -279,6 +298,9 @@ def create_app(
             while not shutdown_event.is_set():
                 state = robot.get_state()
                 state["cameras"] = cameras.status()
+                state["recording"] = (
+                    recorder.status() if recorder is not None else {"enabled": False, "active": False}
+                )
                 state["run_id"] = run_id
                 await websocket.send_text(json.dumps(state))
                 push_now.clear()

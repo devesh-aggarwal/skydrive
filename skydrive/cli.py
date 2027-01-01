@@ -5,13 +5,16 @@ from __future__ import annotations
 import argparse
 import logging
 import signal
+import sys
 import threading
 import time
 import webbrowser
+from pathlib import Path
 
 import uvicorn
 
 from .cameras import CameraManager, CameraSpec, detect_macbook_camera
+from .recorder import DEFAULT_RECORDINGS_DIR, SessionRecorder
 from .robot import RobotConfig, RobotController
 from .server import create_app
 from .session_log import SessionLogger
@@ -44,6 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-browser", action="store_true", help="Do not automatically open the browser on startup")
     p.add_argument("--keep-alive", action="store_true", help="Keep server running after the browser tab is closed")
     p.add_argument("--no-park", action="store_true", help="Skip graceful park motion before torque-off on exit")
+    p.add_argument(
+        "--recordings-dir",
+        default=str(DEFAULT_RECORDINGS_DIR),
+        help="Directory for automatic session recordings",
+    )
+    p.add_argument("--no-record", action="store_true", help="Disable automatic session recording")
     return p
 
 
@@ -134,12 +143,19 @@ def main(argv: list[str] | None = None) -> None:
             server_holder[0].should_exit = True
 
     session_logger = SessionLogger(enabled=not args.mock)
+    recorder = SessionRecorder(
+        robot,
+        cameras,
+        recordings_dir=Path(args.recordings_dir),
+        enabled=not args.no_record,
+    )
     app = create_app(
         robot,
         cameras,
         auto_close=not args.keep_alive,
         on_browser_close=request_shutdown,
         session_logger=session_logger,
+        recorder=recorder,
     )
 
     config = uvicorn.Config(
@@ -159,9 +175,10 @@ def main(argv: list[str] | None = None) -> None:
     url = f"http://{args.host}:{args.http_port}"
     print(f"\n  SKYDRIVE running at {url}")
     if session_logger.path is not None:
-        print(f"  Move log: {session_logger.path}\n")
-    else:
-        print()
+        print(f"  Move log:   {session_logger.path}")
+    if recorder.enabled:
+        print(f"  Recordings: {recorder.recordings_dir}")
+    print()
 
     if not args.no_browser:
         def _open_when_ready() -> None:
@@ -178,9 +195,40 @@ def main(argv: list[str] | None = None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        recorder.stop()
         cameras.stop()
         robot.disconnect()
         session_logger.close()
+
+        if recorder.enabled and recorder.session_dir is not None:
+            if recorder.decision == "discard":
+                recorder.finalize(keep=False)
+                print("  Recording discarded.\n", flush=True)
+            elif recorder.decision == "keep":
+                print(f"  Recording kept: {recorder.session_dir}\n", flush=True)
+            else:
+                st = recorder.status()
+                dur_s = int(round(st.get("duration_s", 0)))
+                mm, ss = divmod(dur_s, 60)
+                cams_str = ", ".join(sorted(st.get("cameras", {}).keys())) or "telemetry only"
+                if sys.stdin is not None and sys.stdin.isatty():
+                    try:
+                        print(
+                            f"  Recording saved: {recorder.session_dir} ({mm:02d}:{ss:02d}, {cams_str})",
+                            flush=True,
+                        )
+                        ans = input("  Keep this recording? [Y/n]: ").strip().lower()
+                    except (EOFError, KeyboardInterrupt):
+                        ans = "y"
+                    if ans in ("n", "no"):
+                        recorder.finalize(keep=False)
+                        print("  Recording discarded.\n", flush=True)
+                    else:
+                        recorder.finalize(keep=True)
+                        print(f"  Recording kept: {recorder.session_dir}\n", flush=True)
+                else:
+                    recorder.finalize(keep=True)
+                    print(f"  Recording kept: {recorder.session_dir}\n", flush=True)
 
 
 if __name__ == "__main__":

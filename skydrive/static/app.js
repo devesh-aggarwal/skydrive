@@ -5,6 +5,7 @@
   let torque = true;
   let macbookAvailable = false;
   let macbookEnabled = false;
+  let recordingState = { enabled: false, active: false };
   let allowReconnect = true;
   let toastTimer = null;
   const heldState = new Map(); // key -> { delayId, intervalId, streamed }
@@ -131,15 +132,57 @@
     }
   }
 
-  function triggerQuit() {
+  function formatDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function setQuitModalVisible(visible) {
+    const modal = document.getElementById("quit-modal");
+    if (!modal) return;
+    if (visible) {
+      const summary = document.getElementById("quit-summary");
+      if (summary) {
+        const dur = formatDuration(recordingState.duration_s);
+        const cams = Object.keys(recordingState.cameras || {}).join(", ") || "telemetry";
+        const name = recordingState.session_name || "current session";
+        summary.textContent = `Save recordings/${name} (${dur} · ${cams}) before parking the arm and quitting?`;
+      }
+    }
+    modal.classList.toggle("hidden", !visible);
+  }
+
+  function finalizeQuit(keepRecording) {
+    setQuitModalVisible(false);
     stopAllHolds();
     allowReconnect = false;
     flashButton("btn-quit");
-    send({ cmd: "quit" });
-    showToast("PARKING ARM & SHUTTING DOWN — SAFE TO CLOSE TAB", "warn", 0);
+    const payload = { cmd: "quit" };
+    if (typeof keepRecording === "boolean") {
+      payload.keep_recording = keepRecording;
+    }
+    send(payload);
+    const msg =
+      keepRecording === false
+        ? "DISCARDING RECORDING, PARKING ARM & SHUTTING DOWN — SAFE TO CLOSE TAB"
+        : "SAVING RECORDING, PARKING ARM & SHUTTING DOWN — SAFE TO CLOSE TAB";
+    showToast(msg, "warn", 0);
     setTimeout(() => {
       try { window.close(); } catch (_) {}
-    }, 300);
+    }, 350);
+  }
+
+  function triggerQuit() {
+    stopAllHolds();
+    flashButton("btn-quit");
+    if (recordingState && recordingState.enabled) {
+      send({ cmd: "stop" });
+      setQuitModalVisible(true);
+    } else {
+      finalizeQuit(undefined);
+    }
   }
 
   function flashKey(key) {
@@ -301,6 +344,17 @@
     const mb = s.cameras && s.cameras.macbook;
     syncMacbookPanel(Boolean(mb && mb.enabled), Boolean(mb));
 
+    recordingState = s.recording || { enabled: false, active: false };
+    const recBadge = document.getElementById("rec-badge");
+    if (recBadge) {
+      if (recordingState.active) {
+        recBadge.textContent = `● REC ${formatDuration(recordingState.duration_s)}`;
+        recBadge.classList.remove("hidden");
+      } else {
+        recBadge.classList.add("hidden");
+      }
+    }
+
     if (s.ee) {
       document.getElementById("t-x").textContent = `${s.ee.x_mm.toFixed(0)}mm`;
       document.getElementById("t-y").textContent = `${s.ee.y_mm.toFixed(0)}mm`;
@@ -386,6 +440,12 @@
   document.getElementById("btn-park").addEventListener("click", triggerPark);
   document.getElementById("btn-stop").addEventListener("click", triggerStop);
   document.getElementById("btn-quit").addEventListener("click", triggerQuit);
+  document.getElementById("btn-quit-keep").addEventListener("click", () => finalizeQuit(true));
+  document.getElementById("btn-quit-discard").addEventListener("click", () => finalizeQuit(false));
+  document.getElementById("btn-quit-cancel").addEventListener("click", () => setQuitModalVisible(false));
+  document.getElementById("quit-modal").addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) setQuitModalVisible(false);
+  });
   document.getElementById("btn-torque").addEventListener("click", () => {
     stopAllHolds();
     send({ cmd: "set_torque", enabled: !torque });

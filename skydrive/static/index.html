@@ -12,6 +12,7 @@
       <span class="brand">SKYDRIVE</span>
       <span id="conn-badge" class="badge badge-off">OFFLINE</span>
       <span id="motion-badge" class="badge badge-idle">IDLE</span>
+      <span id="rec-badge" class="badge badge-rec hidden">REC 00:00</span>
       <span id="status-msg" class="status-text">INIT</span>
     </div>
 
@@ -41,6 +42,22 @@
   </header>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <div id="quit-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="quit-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h2 id="quit-title">KEEP SESSION RECORDING?</h2>
+      </div>
+      <div class="modal-body">
+        <p class="quit-summary" id="quit-summary">Recording in progress...</p>
+        <div class="quit-actions">
+          <button id="btn-quit-keep" class="action-btn action-on quit-btn">KEEP &amp; QUIT</button>
+          <button id="btn-quit-discard" class="action-btn action-off quit-btn">DISCARD &amp; QUIT</button>
+          <button id="btn-quit-cancel" class="action-btn quit-btn">CANCEL</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div id="guide-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="guide-title">
     <div class="modal-card">

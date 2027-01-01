@@ -144,6 +144,7 @@ class _CameraWorker:
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._jpeg: bytes = self._make_placeholder("OFF" if not self.enabled else "CONNECTING")
+        self._frame: np.ndarray | None = None
         self._seq: int = 1
         self._ok = False
         self._thread: threading.Thread | None = None
@@ -210,15 +211,20 @@ class _CameraWorker:
             self.rotation_deg = (self.rotation_deg + 90) % 360
             return self.rotation_deg
 
-    def _publish(self, jpg: bytes) -> None:
+    def _publish(self, jpg: bytes, frame: np.ndarray | None = None) -> None:
         with self._cond:
             self._jpeg = jpg
+            self._frame = frame
             self._seq += 1
             self._cond.notify_all()
 
     def get_jpeg(self) -> bytes:
         with self._cond:
             return self._jpeg
+
+    def get_frame(self) -> np.ndarray | None:
+        with self._cond:
+            return None if self._frame is None else self._frame.copy()
 
     def wait_next_frame(self, last_seq: int, timeout: float = 0.5) -> tuple[bytes, int]:
         """Block until a newer frame than last_seq arrives or timeout/stop."""
@@ -241,7 +247,7 @@ class _CameraWorker:
             return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
         return frame
 
-    def _make_placeholder(self, msg: str) -> bytes:
+    def _make_placeholder_img(self, msg: str) -> np.ndarray:
         h, w = self.spec.height, self.spec.width
         img = np.full((h, w, 3), 16, dtype=np.uint8)
         for x in range(0, w, 40):
@@ -255,6 +261,10 @@ class _CameraWorker:
         cv2.putText(img, msg, (18, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (120, 130, 145), 1, cv2.LINE_AA)
         ts = time.strftime("%H:%M:%S")
         cv2.putText(img, ts, (w - 92, h - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (90, 100, 115), 1, cv2.LINE_AA)
+        return img
+
+    def _make_placeholder(self, msg: str) -> bytes:
+        img = self._make_placeholder_img(msg)
         ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         return buf.tobytes() if ok else b""
 
@@ -262,7 +272,10 @@ class _CameraWorker:
         if self.mock:
             self._ok = False
             while not self._stop.is_set():
-                self._publish(self._make_placeholder("SIM MODE (NO CAMERA)"))
+                img = self._make_placeholder_img("SIM MODE (NO CAMERA)")
+                ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if ok:
+                    self._publish(buf.tobytes(), frame=img)
                 self._stop.wait(0.5)
             return
 
@@ -306,7 +319,7 @@ class _CameraWorker:
                         frame = self._apply_rotation(frame, deg)
                     ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
                     if ok:
-                        self._publish(buf.tobytes())
+                        self._publish(buf.tobytes(), frame=frame)
                 else:
                     self._ok = False
                     self._publish(self._make_placeholder("FRAME READ FAILED"))
