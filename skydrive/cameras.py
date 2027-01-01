@@ -223,8 +223,9 @@ class _CameraWorker:
             return self._jpeg
 
     def get_frame(self) -> np.ndarray | None:
+        """Return latest immutable frame by reference (zero-copy, avoids holding _cond during memcpy)."""
         with self._cond:
-            return None if self._frame is None else self._frame.copy()
+            return self._frame
 
     def wait_next_frame(self, last_seq: int, timeout: float = 0.5) -> tuple[bytes, int]:
         """Block until a newer frame than last_seq arrives or timeout/stop."""

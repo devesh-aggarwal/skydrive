@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import shutil
 import threading
 import time
@@ -54,6 +55,7 @@ class SessionRecorder:
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._cmd_queue: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
 
         self.active: bool = False
@@ -83,7 +85,7 @@ class SessionRecorder:
             session_dir.mkdir(parents=True, exist_ok=True)
 
             tele_path = session_dir / "telemetry.jsonl"
-            fp = tele_path.open("a", encoding="utf-8", buffering=1)
+            fp = tele_path.open("a", encoding="utf-8", buffering=65536)
         except Exception as exc:
             logger.warning("Failed to start session recording: %s", exc)
             self.enabled = False
@@ -114,14 +116,22 @@ class SessionRecorder:
                 except Exception:
                     pass
 
+    def _drain_cmd_queue(self) -> None:
+        while True:
+            try:
+                rec = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._write_telemetry_line(rec)
+
     def record_command(self, msg: dict[str, Any], state: dict[str, Any] | None = None) -> None:
+        """Enqueue a command event lock-free (zero disk I/O on the WebSocket command hot-path)."""
         if not self.active:
             return
-        with self._lock:
-            self._cmd_count += 1
+        now = time.time()
         rec: dict[str, Any] = {
-            "t": round(time.time() - self.started_ts, 4),
-            "ts": round(time.time(), 4),
+            "t": round(now - self.started_ts, 4),
+            "ts": round(now, 4),
             "event": "cmd",
             "msg": msg,
         }
@@ -130,7 +140,9 @@ class SessionRecorder:
             rec["ee"] = state.get("ee")
             rec["target_ee"] = state.get("target_ee")
             rec["joints"] = state.get("joints")
-        self._write_telemetry_line(rec)
+        self._cmd_queue.put_nowait(rec)
+        with self._lock:
+            self._cmd_count += 1
 
     def _run(self) -> None:
         dt = 1.0 / self.fps
@@ -180,7 +192,8 @@ class SessionRecorder:
             except Exception as exc:
                 logger.debug("Frame write failed for %s: %s", name, exc)
 
-        # 2) Write synchronized telemetry snapshot
+        # 2) Drain any queued command events and write synchronized telemetry snapshot
+        self._drain_cmd_queue()
         try:
             st = self.robot.get_state()
             self._write_telemetry_line(
@@ -207,6 +220,7 @@ class SessionRecorder:
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
+        self._drain_cmd_queue()
 
         with self._lock:
             self.active = False
