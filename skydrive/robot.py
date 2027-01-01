@@ -1295,19 +1295,23 @@ class RobotController:
             grip_tgt = float(self.target_q[5])
 
         # Stage 1: Move in joint space to high tucked midpoint above target key's pan
-        mid_q = np.array([target_q5[0], -95.0, 30.0, 90.0, target_q5[4], grip_tgt], dtype=np.float64)
+        mid_q = np.array([target_q5[0], -88.0, 30.0, 90.0, target_q5[4], grip_tgt], dtype=np.float64)
         with self._lock:
             if self._piano_cancel.is_set() or self._shutting_down or self._faulted or not self.torque_enabled:
                 return False
             self._interp_space = "joint"
             self._slew_rate_deg_s = float(self.cfg.park_deg_per_sec)
-            self._pending_p_coeff = 24
+            self._pending_p_coeff = 28
             self.target_q = mid_q
             self.target_ee = self.kin.ee_state(mid_q[:5])
             self._cmd_epoch += 1
             self.status_msg = "UNFOLDING"
         self._wake_event.set()
-        if not self._wait_piano_pose(mid_q[:5], tol_deg=8.0, timeout_s=5.0):
+        if not self._wait_piano_pose(mid_q[:5], tol_deg=12.0, timeout_s=5.0):
+            if not self._piano_cancel.is_set():
+                with self._lock:
+                    self.status_msg = "UNFOLD TIMEOUT"
+                    self._piano_last_error = "UNFOLD TIMEOUT"
             return False
 
         # Stage 2: Smooth joint-space descent from mid_q -> target_q5 (keeps min_Z >= hover, max_X <= 185mm)
@@ -1317,13 +1321,18 @@ class RobotController:
                 return False
             self._interp_space = "joint"
             self._slew_rate_deg_s = float(self.cfg.park_deg_per_sec)
-            self._pending_p_coeff = 24
+            self._pending_p_coeff = 28
             self.target_q = hov_q
             self.target_ee = self.kin.ee_state(target_q5)
             self._locked_z_m = float(self.target_ee["z"])
             self._cmd_epoch += 1
         self._wake_event.set()
-        return self._wait_piano_pose(target_q5, tol_deg=3.0, timeout_s=4.0, tol_z_m=0.005, tol_xy_m=0.005)
+        ok = self._wait_piano_pose(target_q5, tol_deg=4.0, timeout_s=4.5, tol_z_m=0.006, tol_xy_m=0.007)
+        if not ok and not self._piano_cancel.is_set():
+            with self._lock:
+                self.status_msg = "UNFOLD TIMEOUT"
+                self._piano_last_error = "UNFOLD TIMEOUT"
+        return ok
 
     def _command_pose_unlocked(self, q5: np.ndarray, slew_deg_s: float, lin_m_s: float, p_coeff: int | None = None) -> bool:
         if self._piano_cancel.is_set() or self._shutting_down or self._faulted or not self.torque_enabled:
