@@ -162,9 +162,21 @@ def create_app(
             return JSONResponse({"ok": False, "error": "Provide 'notes' list or string"}, status_code=400)
         bpm = _finite_float(body.get("bpm", 95.0), 95.0)
         raw_depth = body.get("depth_mm")
-        depth_mm = None if raw_depth is None else _finite_float(raw_depth, 36.0)
-        ok = robot.play_notes([str(n) for n in notes[:64]], bpm=bpm, depth_mm=depth_mm)
-        return JSONResponse({"ok": ok, "status": robot.status_msg}, headers=NO_CACHE_HEADERS)
+        depth_mm = None if raw_depth is None else _finite_float(raw_depth, 34.0)
+        if len(notes) > 256:
+            return JSONResponse({"ok": False, "error": "Max 256 notes per request"}, status_code=400)
+        ok = robot.play_notes([str(n) for n in notes], bpm=bpm, depth_mm=depth_mm)
+        status_code = 200 if ok else (400 if "INVALID NOTE" in robot.status_msg else 409)
+        return JSONResponse(
+            {
+                "ok": ok,
+                "queued": len(notes) if ok else 0,
+                "queue_len": len(robot._piano_queue),
+                "status": robot.status_msg,
+            },
+            status_code=status_code,
+            headers=NO_CACHE_HEADERS,
+        )
 
     async def api_closing(request) -> Response:
         # Sent via navigator.sendBeacon on pagehide so tab-close triggers promptly

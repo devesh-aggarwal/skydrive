@@ -302,7 +302,7 @@
     const motionBadge = document.getElementById("motion-badge");
     const statusText = String(s.status || "");
     const isFault = /ERR|FAULT/.test(statusText);
-    const isWarn = /LIMIT|CONTACT|LAG|FLOOR|LIFT|LOCKED|DISABLED|CALIBRATE|STOPPED|WAIT/.test(statusText);
+    const isWarn = /LIMIT|CONTACT|LAG|FLOOR|LIFT|LOCKED|DISABLED|CALIBRATE|STOPPED|WAIT|TIMEOUT|FULL/.test(statusText);
 
     if (!s.connected) {
       motionBadge.textContent = isFault ? statusText : "OFFLINE";
