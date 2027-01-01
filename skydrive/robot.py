@@ -25,10 +25,10 @@ logger = logging.getLogger(__name__)
 # Safe neutral hovering pose above the workspace (deg for joints 0..4, 0..100 for gripper)
 HOME_Q = np.array([0.0, -30.0, 30.0, 60.0, 0.0, 50.0], dtype=np.float64)
 
-# Retracted-back, zero-swing-forward park pose: arm folded all the way behind the base
-# (v2 tip at x=-192.5mm, z=+344.9mm). 2-stage retract through q_mid=[pan,-95,30,90,pan]
-# stays strictly <=185mm in X and >=9.6mm in Z (never touches piano keys or fallboard).
-PARK_Q = np.array([0.0, -98.0, -85.0, 90.0, 0.0, 50.0], dtype=np.float64)
+# Retracted-back, zero-swing-forward park pose: arm folded behind the base
+# (v2 tip at x=-133mm, z=+396mm, shoulder_lift=-85 deg — 18 deg clear of the -103 deg
+# rear mechanical hardstop so shoulder_lift never trips STS3215 overload protection!).
+PARK_Q = np.array([0.0, -85.0, -85.0, 90.0, 0.0, 50.0], dtype=np.float64)
 
 STEP_PRESETS: dict[str, dict[str, float]] = {
     "fine": {"xyz_m": 0.003, "pitch_deg": 2.0, "roll_deg": 3.5, "grip": 3.0},
@@ -206,8 +206,15 @@ class RobotController:
         try:
             pos = robot.bus.sync_read("Present_Position", num_retry=3)
             q = np.array([float(pos[j]) for j in ALL_JOINTS], dtype=np.float64)
+            # Clear any latched STS3215 overload protection on arm joints before enabling torque
+            try:
+                robot.bus.disable_torque(list(ARM_JOINTS))
+                time.sleep(0.04)
+            except Exception:
+                pass
             self._restore_torque_limits(robot, piano_mode=self.piano_mode)
             robot.bus.sync_write("Goal_Position", {j: float(q[i]) for i, j in enumerate(ALL_JOINTS)})
+            robot.bus.enable_torque()
         except Exception:
             try:
                 robot.disconnect()
@@ -300,7 +307,7 @@ class RobotController:
                         self._ensure_safe_lift_sync(safe_z)
                         with self._lock:
                             cur_q = self.present_q.copy()
-                mid_q = np.array([cur_q[0], -95.0, 30.0, 90.0, cur_q[4], grip_tgt], dtype=np.float64)
+                mid_q = np.array([cur_q[0], -85.0, 30.0, 90.0, cur_q[4], grip_tgt], dtype=np.float64)
                 with self._lock:
                     self._interp_space = "joint"
                     self._slew_rate_deg_s = float(self.cfg.park_deg_per_sec)
@@ -1295,7 +1302,7 @@ class RobotController:
             grip_tgt = float(self.target_q[5])
 
         # Stage 1: Move in joint space to high tucked midpoint above target key's pan
-        mid_q = np.array([target_q5[0], -88.0, 30.0, 90.0, target_q5[4], grip_tgt], dtype=np.float64)
+        mid_q = np.array([target_q5[0], -85.0, 30.0, 90.0, target_q5[4], grip_tgt], dtype=np.float64)
         with self._lock:
             if self._piano_cancel.is_set() or self._shutting_down or self._faulted or not self.torque_enabled:
                 return False

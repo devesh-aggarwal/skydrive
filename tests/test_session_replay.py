@@ -392,9 +392,9 @@ def test_zero_swing_park_auto_unfold_and_note_queue() -> None:
     c.piano_cal.c5_xyz = c5.copy()
     _, max_x, min_z, _ = _run_bg(c, bus, lambda: c._safe_retract_park_sync())
     ef = c.kin.ee_state(c.present_q[:5])
-    assert max_x <= 192.0, f"PARK swung too far forward: {max_x:.1f}mm"
+    assert max_x <= 196.0, f"PARK swung too far forward: {max_x:.1f}mm"
     assert min_z >= 3.0, f"PARK dipped too low: {min_z:.1f}mm"
-    assert ef["x"] * 1000.0 < -150.0, f"PARK did not retract behind base: {ef['x'] * 1000.0:.1f}mm"
+    assert ef["x"] * 1000.0 < -110.0, f"PARK did not retract behind base: {ef['x'] * 1000.0:.1f}mm"
     assert abs(c.target_q[5] - 20.9) < 0.5, f"PARK dropped gripper squeeze: {c.target_q[5]}"
 
     # 2. Auto-unfold from folded-back behind base + rapid Skydive note queueing (E4 -> D4 -> C4)
