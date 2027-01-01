@@ -23,9 +23,8 @@ HOME_Q = np.array([0.0, -30.0, 30.0, 60.0, 0.0, 50.0], dtype=np.float64)
 PARK_Q = np.array([0.0, -90.0, 90.0, 50.0, 0.0, 50.0], dtype=np.float64)
 
 STEP_PRESETS: dict[str, dict[str, float]] = {
-    "fine": {"xyz_m": 0.003, "pitch_deg": 2.0, "roll_deg": 3.5, "grip": 3.0, "joint_deg": 1.5},
-    "med": {"xyz_m": 0.009, "pitch_deg": 5.0, "roll_deg": 10.0, "grip": 8.0, "joint_deg": 4.5},
-    "coarse": {"xyz_m": 0.022, "pitch_deg": 12.0, "roll_deg": 22.0, "grip": 18.0, "joint_deg": 11.0},
+    "fine": {"xyz_m": 0.003, "pitch_deg": 2.0, "roll_deg": 3.5, "grip": 3.0},
+    "med": {"xyz_m": 0.009, "pitch_deg": 5.0, "roll_deg": 10.0, "grip": 8.0},
 }
 
 # Max allowed lead of commanded setpoint ahead of measured position (deg).
@@ -96,8 +95,7 @@ class RobotController:
 
         self.connected: bool = False
         self.torque_enabled: bool = True
-        self.mode: str = "ik"  # "ik" | "joint"
-        self.step_level: str = "med"  # "fine" | "med" | "coarse"
+        self.step_level: str = "med"  # "fine" | "med"
         self.xy_yaw_deg: float = float(self.cfg.xy_yaw_deg)
         self.z_min_m: float | None = self.cfg.z_min_m
         self.status_msg: str = "INIT"
@@ -931,46 +929,6 @@ class RobotController:
                 self.last_action_ts = time.time()
         self._wake_event.set()
 
-    def apply_joint_step(self, joint: str, direction: float, label: str = "") -> None:
-        if joint not in ALL_JOINTS:
-            return
-        idx = ALL_JOINTS.index(joint)
-        direction = float(np.clip(direction, -1.0, 1.0))
-        with self._lock:
-            if self._shutting_down:
-                return
-            if not self.connected or not self.torque_enabled:
-                self.status_msg = "TORQUE OFF"
-                return
-            if self._faulted:
-                self.status_msg = "COMM FAULT"
-                return
-            preset = STEP_PRESETS[self.step_level]
-            if idx == 5:
-                self.target_q[5] = float(np.clip(self.target_q[5] + direction * preset["grip"], 0.0, 100.0))
-                self.status_msg = "OK"
-            else:
-                step = direction * preset["joint_deg"]
-                cand_q = self.target_q[:5].copy()
-                cand_q[idx] = float(np.clip(cand_q[idx] + step, self.kin.lower_deg[idx], self.kin.upper_deg[idx]))
-                if abs(cand_q[idx] - self.target_q[idx]) < 0.05:
-                    self.status_msg = f"LIMIT: {joint}"
-                    return
-                cur_z = self.kin.ee_state(self.target_q[:5])["z"]
-                new_ee = self.kin.ee_state(cand_q)
-                if self.z_min_m is not None and new_ee["z"] < self.z_min_m and new_ee["z"] < cur_z:
-                    self.status_msg = f"Z FLOOR {int(round(self.z_min_m * 1000))}mm"
-                    return
-                self._interp_space = "joint"
-                self.target_q[:5] = cand_q
-                self.target_ee = new_ee
-                self._cmd_epoch += 1
-                self.status_msg = "OK"
-            if label:
-                self.last_action = label
-                self.last_action_ts = time.time()
-        self._wake_event.set()
-
     def set_gripper(self, value: float, label: str = "") -> None:
         with self._lock:
             if self._shutting_down or self._faulted:
@@ -1043,14 +1001,6 @@ class RobotController:
             self._cmd_epoch += 1
             self.status_msg = "ENABLING..." if enabled else "DISABLING..."
 
-    def set_mode(self, mode: str) -> None:
-        if mode not in ("ik", "joint"):
-            return
-        with self._lock:
-            self.mode = mode
-            self.cmd_ee = self.kin.ee_state(self.cmd_q[:5])
-            self.target_ee = self.kin.ee_state(self.target_q[:5])
-
     def set_step_level(self, level: str) -> None:
         if level not in STEP_PRESETS:
             return
@@ -1107,7 +1057,6 @@ class RobotController:
                 "connected": self.connected,
                 "mock": self.cfg.mock,
                 "torque": self.torque_enabled,
-                "mode": self.mode,
                 "step_level": self.step_level,
                 "step_preset": STEP_PRESETS[self.step_level],
                 "xy_yaw_deg": self.xy_yaw_deg,

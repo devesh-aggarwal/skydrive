@@ -23,7 +23,7 @@ from .cameras import CameraManager
 from .recorder import SessionRecorder
 from .robot import RobotController
 from .session_log import SessionLogger
-from .settings import save_settings
+from .settings import load_settings, save_settings
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -71,6 +71,7 @@ def create_app(
     ui_clients: set[WebSocket] = set()
     ui_ever_connected = False
     close_timer_task: asyncio.Task[None] | None = None
+    cams_swapped = bool(load_settings().get("cams_swapped", False))
 
     def _trigger_shutdown(reason: str) -> None:
         if shutdown_event.is_set():
@@ -137,6 +138,7 @@ def create_app(
     async def api_state(_request) -> JSONResponse:
         state = robot.get_state()
         state["cameras"] = cameras.status()
+        state["cams_swapped"] = cams_swapped
         state["recording"] = recorder.status() if recorder is not None else {"enabled": False, "active": False}
         state["run_id"] = run_id
         return JSONResponse(state, headers=NO_CACHE_HEADERS)
@@ -180,6 +182,7 @@ def create_app(
         )
 
     def _handle_command(msg: dict[str, Any]) -> None:
+        nonlocal cams_swapped
         cmd = msg.get("cmd")
         pre_state = robot.get_state() if session_logger is not None else None
         if cmd == "ik_step":
@@ -190,12 +193,6 @@ def create_app(
                 dpitch=_finite_float(msg.get("dpitch", 0.0)),
                 droll=_finite_float(msg.get("droll", 0.0)),
                 dgrip=_finite_float(msg.get("dgrip", 0.0)),
-                label=str(msg.get("label", ""))[:40],
-            )
-        elif cmd == "joint_step":
-            robot.apply_joint_step(
-                joint=str(msg.get("joint", "")),
-                direction=_finite_float(msg.get("dir", 0.0)),
                 label=str(msg.get("label", ""))[:40],
             )
         elif cmd == "set_gripper":
@@ -221,10 +218,11 @@ def create_app(
             val = msg.get("enabled", True)
             if isinstance(val, bool):
                 robot.set_torque(val)
-        elif cmd == "set_mode":
-            robot.set_mode(str(msg.get("mode", "ik")))
         elif cmd == "set_step_level":
             robot.set_step_level(str(msg.get("level", "med")))
+        elif cmd == "swap_cam_labels":
+            cams_swapped = not cams_swapped
+            save_settings({"cams_swapped": cams_swapped})
         elif cmd == "rotate_cam":
             cam = str(msg.get("cam", ""))
             deg = cameras.rotate(cam)
@@ -265,7 +263,6 @@ def create_app(
                     "cmd",
                     {
                         "msg": msg,
-                        "mode": post_state["mode"],
                         "step": post_state["step_level"],
                         "xy_yaw": post_state["xy_yaw_deg"],
                         "z_min_mm": post_state["z_min_mm"],
@@ -298,6 +295,7 @@ def create_app(
             while not shutdown_event.is_set():
                 state = robot.get_state()
                 state["cameras"] = cameras.status()
+                state["cams_swapped"] = cams_swapped
                 state["recording"] = (
                     recorder.status() if recorder is not None else {"enabled": False, "active": False}
                 )

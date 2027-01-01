@@ -10,22 +10,14 @@
   <header class="topbar">
     <div class="topbar-left">
       <span class="brand">SKYDRIVE</span>
-      <span id="conn-badge" class="badge badge-off">OFFLINE</span>
-      <span id="motion-badge" class="badge badge-idle">IDLE</span>
+      <span id="motion-badge" class="badge badge-off">OFFLINE</span>
       <span id="rec-badge" class="badge badge-rec hidden">REC 00:00</span>
-      <span id="status-msg" class="status-text">INIT</span>
     </div>
 
     <div class="topbar-center">
-      <div class="seg-group" role="group" aria-label="Control mode">
-        <button id="btn-mode-ik" class="seg active" data-mode="ik">IK <kbd>M</kbd></button>
-        <button id="btn-mode-joint" class="seg" data-mode="joint">JOINT</button>
-      </div>
-
       <div class="seg-group" role="group" aria-label="Step size">
         <button class="seg" data-step="fine"><kbd>1</kbd> FINE</button>
         <button class="seg active" data-step="med"><kbd>2</kbd> MED</button>
-        <button class="seg" data-step="coarse"><kbd>3</kbd> COARSE</button>
       </div>
 
       <button id="btn-macbook-cam" class="action-btn" title="Toggle built-in MacBook camera">MACBOOK CAM: OFF</button>
@@ -67,14 +59,14 @@
       </div>
       <div class="modal-body">
         <section class="guide-section">
-          <h3>HOW TO DRIVE THE ARM (IK MODE)</h3>
+          <h3>HOW TO DRIVE THE ARM</h3>
           <ul>
             <li><b>XY Plane:</b> <kbd>W</kbd> Forward, <kbd>S</kbd> Back, <kbd>A</kbd> Left, <kbd>D</kbd> Right.</li>
             <li><b>Height (Z):</b> <kbd>R</kbd> Up, <kbd>F</kbd> Down.</li>
             <li><b>Wrist Orientation:</b> <kbd>T</kbd> / <kbd>G</kbd> Pitch Up/Down, <kbd>Q</kbd> / <kbd>E</kbd> Roll CW/CCW.</li>
             <li><b>Gripper:</b> <kbd>J</kbd> / <kbd>K</kbd> incremental Open/Close, <kbd>O</kbd> Full Open, <kbd>C</kbd> Shut.</li>
-            <li><b>Step Size:</b> <kbd>1</kbd> FINE (3 mm), <kbd>2</kbd> MED (9 mm), <kbd>3</kbd> COARSE (22 mm).</li>
-            <li><b>Actions:</b> <kbd>M</kbd> Toggle IK / Joint mode, <kbd>H</kbd> Home, <kbd>P</kbd> Park, <kbd>X</kbd> Stop immediately.</li>
+            <li><b>Step Size:</b> <kbd>1</kbd> FINE (3 mm), <kbd>2</kbd> MED (9 mm).</li>
+            <li><b>Actions:</b> <kbd>H</kbd> Home, <kbd>P</kbd> Park (fold to rest), <kbd>X</kbd> Stop immediately in place.</li>
           </ul>
         </section>
 
@@ -89,11 +81,11 @@
         <section class="guide-section">
           <h3>TIPS FOR SKYDIVE AGENTS</h3>
           <ul>
-            <li><b>Two-Stage Approach:</b> Use the <b>OVERHEAD</b> camera with <b>COARSE/MED</b> to position the gripper directly above the target first, then switch to <b>HAND-EYE</b> + <b>1 FINE</b> to descend (<kbd>F</kbd>) and grasp.</li>
-            <li><b>Check Motion Status:</b> Wait for the top badge to read <b>SETTLED</b> before judging alignment from the cameras.</li>
+            <li><b>Two-Stage Approach:</b> Use the <b>OVERHEAD</b> camera with <b>2 MED</b> to position the gripper directly above the target first, then switch to <b>HAND-EYE</b> + <b>1 FINE</b> to descend (<kbd>F</kbd>) and grasp.</li>
+            <li><b>Check Motion Status:</b> Wait for the top-left badge to read <b>SETTLED</b> before judging alignment from the cameras.</li>
             <li><b>Grasping Sequence:</b> Press <kbd>O</kbd> (Full Open) before descending onto an object, center the object on the Hand-Eye crosshair, then press <kbd>K</kbd> or <kbd>C</kbd> to grip and <kbd>R</kbd> to lift.</li>
-            <li><b>Recovering from Limits:</b> If status shows <b>LIMIT</b> or <b>PITCH LIMIT</b>, retract slightly (<kbd>S</kbd>) or adjust height (<kbd>R</kbd>/<kbd>F</kbd>) to free the wrist joint.</li>
-            <li><b>Extra View:</b> Toggle <b>MACBOOK CAM</b> in the top bar for a third-person side/front view of the workspace.</li>
+            <li><b>Recovering from Limits:</b> If the badge shows <b>LIMIT</b> or <b>PITCH LIMIT</b>, retract slightly (<kbd>S</kbd>) or adjust height (<kbd>R</kbd>/<kbd>F</kbd>) to free the wrist joint.</li>
+            <li><b>Cameras:</b> Click <b>OVERHEAD</b> or <b>HAND-EYE</b> to swap labels if USB ports changed, or toggle <b>MACBOOK CAM</b> for a third-person view.</li>
             <li><b>Important:</b> Do not press <kbd>Esc</kbd> (reserved by Skydive). Use <kbd>X</kbd> to stop motion and <b>CLOSE</b> to dismiss this guide.</li>
           </ul>
         </section>
@@ -104,27 +96,29 @@
   <main id="cameras-grid" class="cameras">
     <section class="cam-panel">
       <div class="cam-bar">
-        <span class="cam-title">OVERHEAD</span>
+        <button id="title-fixed" class="cam-title-btn" data-swap-cams title="Click to swap OVERHEAD / HAND-EYE labels">OVERHEAD</button>
         <div class="cam-tools">
+          <button id="btn-reticle-fixed" class="mini-btn hidden" title="Toggle center crosshair">CROSS</button>
           <button class="mini-btn" data-rotate="fixed" title="Rotate image 90 deg">ROT</button>
         </div>
       </div>
       <div class="cam-frame">
         <img id="img-fixed" src="/stream/fixed" alt="Overhead camera" />
+        <div id="reticle-fixed" class="reticle hidden"></div>
       </div>
     </section>
 
     <section class="cam-panel">
       <div class="cam-bar">
-        <span class="cam-title">HAND-EYE</span>
+        <button id="title-handeye" class="cam-title-btn" data-swap-cams title="Click to swap OVERHEAD / HAND-EYE labels">HAND-EYE</button>
         <div class="cam-tools">
-          <button id="btn-reticle" class="mini-btn active" title="Toggle center crosshair">CROSS</button>
+          <button id="btn-reticle-handeye" class="mini-btn active" title="Toggle center crosshair">CROSS</button>
           <button class="mini-btn" data-rotate="handeye" title="Rotate image 90 deg">ROT</button>
         </div>
       </div>
       <div class="cam-frame">
         <img id="img-handeye" src="/stream/handeye" alt="Hand-eye camera" />
-        <div id="reticle" class="reticle"></div>
+        <div id="reticle-handeye" class="reticle"></div>
       </div>
     </section>
 
@@ -184,75 +178,11 @@
         <div class="grip-grid">
           <button class="key-btn" data-key="j"><kbd>J</kbd><span>OPEN</span></button>
           <button class="key-btn" data-key="k"><kbd>K</kbd><span>CLOSE</span></button>
-          <button class="key-btn key-sub" data-key="o"><kbd>O</kbd><span>FULL</span></button>
-          <button class="key-btn key-sub" data-key="c"><kbd>C</kbd><span>SHUT</span></button>
+          <button class="key-btn" data-key="o"><kbd>O</kbd><span>FULL</span></button>
+          <button class="key-btn" data-key="c"><kbd>C</kbd><span>SHUT</span></button>
         </div>
       </div>
     </div>
-
-    <div id="controls-joint" class="controls-row hidden">
-      <div class="cluster">
-        <div class="cluster-label">PAN</div>
-        <div class="row-grid">
-          <button class="key-btn" data-key="a"><kbd>A</kbd><span>+</span></button>
-          <button class="key-btn" data-key="d"><kbd>D</kbd><span>-</span></button>
-        </div>
-      </div>
-      <div class="cluster">
-        <div class="cluster-label">LIFT</div>
-        <div class="col-grid">
-          <button class="key-btn" data-key="w"><kbd>W</kbd><span>+</span></button>
-          <button class="key-btn" data-key="s"><kbd>S</kbd><span>-</span></button>
-        </div>
-      </div>
-      <div class="cluster">
-        <div class="cluster-label">ELBOW</div>
-        <div class="col-grid">
-          <button class="key-btn" data-key="r"><kbd>R</kbd><span>+</span></button>
-          <button class="key-btn" data-key="f"><kbd>F</kbd><span>-</span></button>
-        </div>
-      </div>
-      <div class="cluster">
-        <div class="cluster-label">W-FLEX</div>
-        <div class="col-grid">
-          <button class="key-btn" data-key="t"><kbd>T</kbd><span>+</span></button>
-          <button class="key-btn" data-key="g"><kbd>G</kbd><span>-</span></button>
-        </div>
-      </div>
-      <div class="cluster">
-        <div class="cluster-label">W-ROLL</div>
-        <div class="row-grid">
-          <button class="key-btn" data-key="q"><kbd>Q</kbd><span>-</span></button>
-          <button class="key-btn" data-key="e"><kbd>E</kbd><span>+</span></button>
-        </div>
-      </div>
-      <div class="cluster">
-        <div class="cluster-label">GRIP</div>
-        <div class="row-grid">
-          <button class="key-btn" data-key="j"><kbd>J</kbd><span>OPEN</span></button>
-          <button class="key-btn" data-key="k"><kbd>K</kbd><span>CLOSE</span></button>
-        </div>
-      </div>
-    </div>
-
-    <aside class="telemetry">
-      <div class="tele-grid">
-        <div class="tele-cell"><span class="tele-k">X</span><span id="t-x" class="tele-v">0mm</span></div>
-        <div class="tele-cell"><span class="tele-k">Y</span><span id="t-y" class="tele-v">0mm</span></div>
-        <div class="tele-cell"><span class="tele-k">Z</span><span id="t-z" class="tele-v">0mm</span></div>
-        <div class="tele-cell"><span class="tele-k">PITCH</span><span id="t-pitch" class="tele-v">0&deg;</span></div>
-        <div class="tele-cell"><span class="tele-k">ROLL</span><span id="t-roll" class="tele-v">0&deg;</span></div>
-        <div class="tele-cell"><span class="tele-k">GRIP</span><span id="t-grip" class="tele-v">0%</span></div>
-      </div>
-      <div class="joint-strip" id="joint-strip">
-        <span>J1 <b id="j-pan">0</b></span>
-        <span>J2 <b id="j-lift">0</b></span>
-        <span>J3 <b id="j-elbow">0</b></span>
-        <span>J4 <b id="j-wflex">0</b></span>
-        <span>J5 <b id="j-wroll">0</b></span>
-        <span>J6 <b id="j-grip">0</b></span>
-      </div>
-    </aside>
   </footer>
 
   <script>window.__SKYDRIVE_RUN_ID__ = "__RUN_ID__";</script>

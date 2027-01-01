@@ -67,8 +67,6 @@ body {
   background: var(--panel-2);
   border-radius: 3px;
 }
-.badge-live { color: #4ade80; border-color: #22c55e; }
-.badge-sim  { color: var(--accent); border-color: var(--accent); }
 .badge-off  { color: #f87171; border-color: var(--danger); }
 .badge-idle { color: var(--muted); border-color: var(--border); }
 .badge-moving { color: #fbbf24; border-color: var(--warn); }
@@ -79,14 +77,6 @@ body {
   background: #450a0a;
   font-family: var(--mono);
 }
-
-.status-text {
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
-  min-width: 72px;
-}
-.status-text.warn { color: #fbbf24; }
 
 .seg-group {
   display: flex;
@@ -211,6 +201,25 @@ kbd {
   color: #fff;
 }
 
+.cam-title-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 2px 6px;
+  margin-left: -6px;
+  font-family: var(--sans);
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  font-size: 12px;
+  color: #fff;
+  cursor: pointer;
+}
+.cam-title-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.1);
+}
+
 .cam-tools {
   display: flex;
   gap: 6px;
@@ -270,12 +279,11 @@ kbd {
   width: 32px;
 }
 
-/* High-contrast, enlarged bottom control dock for Skydive readability */
+/* High-contrast, enlarged, centered bottom control dock for Skydive readability */
 .dock {
   display: flex;
-  align-items: stretch;
-  justify-content: space-between;
-  gap: 16px;
+  align-items: center;
+  justify-content: center;
   padding: 14px 16px;
   background: #0d121b;
   border-top: 2px solid #475569;
@@ -284,7 +292,8 @@ kbd {
 .controls-row {
   display: flex;
   align-items: flex-end;
-  gap: 16px;
+  justify-content: center;
+  gap: 20px;
   flex-wrap: wrap;
 }
 
@@ -311,7 +320,7 @@ kbd {
 
 .col-grid {
   display: grid;
-  grid-template-rows: repeat(2, 1fr);
+  grid-template-rows: repeat(2, 58px);
   gap: 6px;
   width: 78px;
 }
@@ -325,6 +334,7 @@ kbd {
 .grip-grid {
   display: grid;
   grid-template-columns: repeat(2, 78px);
+  grid-template-rows: repeat(2, 58px);
   gap: 6px;
 }
 
@@ -355,15 +365,6 @@ kbd {
   letter-spacing: 0.04em;
   color: #ffffff;
 }
-.key-btn.key-sub {
-  height: 40px;
-  flex-direction: row;
-  gap: 6px;
-}
-.key-btn.key-sub kbd {
-  font-size: 15px;
-  padding: 1px 6px;
-}
 .key-btn.pressed {
   background: #0284c7;
   border-color: #ffffff;
@@ -376,68 +377,7 @@ kbd {
 }
 .key-btn.pressed span { color: #ffffff; }
 
-.telemetry {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  min-width: 340px;
-  border-left: 2px solid #475569;
-  padding-left: 16px;
-  gap: 8px;
-}
-
-.tele-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px 10px;
-}
-
-.tele-cell {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  background: #161f2e;
-  border: 1px solid #475569;
-  border-radius: 4px;
-  padding: 7px 10px;
-}
-
-.tele-k {
-  color: #cbd5e1;
-  font-size: 12px;
-  font-weight: 800;
-}
-.tele-v {
-  color: #ffffff;
-  font-family: var(--mono);
-  font-weight: 800;
-  font-size: 15px;
-}
-
-.joint-strip {
-  display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 6px;
-  font-size: 11px;
-  font-weight: 700;
-  color: #cbd5e1;
-}
-.joint-strip span {
-  background: #090d14;
-  border: 1px solid #475569;
-  border-radius: 4px;
-  padding: 5px 4px;
-  text-align: center;
-}
-.joint-strip b {
-  display: block;
-  color: #ffffff;
-  font-family: var(--mono);
-  font-size: 13px;
-  margin-top: 2px;
-}
-
-/* Skydive instructions & tips modal */
+/* Modals (Guide + Quit Recording Confirmation) */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -462,22 +402,6 @@ kbd {
 }
 .modal-card-sm {
   width: min(500px, 92vw);
-}
-.quit-summary {
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.5;
-  color: #e2e8f0;
-}
-.quit-actions {
-  display: flex;
-  gap: 10px;
-  justify-content: flex-end;
-  margin-top: 6px;
-}
-.quit-btn {
-  padding: 10px 16px;
-  font-size: 13px;
 }
 
 .modal-header {
@@ -504,6 +428,25 @@ kbd {
   flex-direction: column;
   gap: 14px;
   user-select: text;
+}
+
+.quit-summary {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: #e2e8f0;
+}
+
+.quit-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
+.quit-btn {
+  padding: 10px 16px;
+  font-size: 13px;
 }
 
 .guide-section h3 {

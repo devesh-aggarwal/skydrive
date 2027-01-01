@@ -96,7 +96,7 @@ def test_agent_closed_loop_navigation_20_targets() -> None:
                 break
 
             # Choose step level like a human/agent
-            rc.step_level = "coarse" if dist > 0.07 else ("med" if dist > 0.022 else "fine")
+            rc.step_level = "med" if dist > 0.015 else "fine"
 
             # Pick largest-error axis
             ax = max((abs(ex), "x"), (abs(ey), "y"), (abs(ez), "z"))[1]

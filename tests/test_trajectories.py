@@ -44,7 +44,7 @@ def test_cartesian_trajectories_no_dip_or_wrong_way() -> None:
         assert res.converged, f"Setup pose {pname} unreachable"
         q_start = np.append(res.q_deg, 50.0)
 
-        for level in ("fine", "med", "coarse"):
+        for level in ("fine", "med"):
             rc.step_level = level
             for dname, kwargs in DIRECTIONS:
                 rc.present_q = q_start.copy()

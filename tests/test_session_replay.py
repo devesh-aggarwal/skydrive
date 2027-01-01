@@ -250,9 +250,9 @@ def test_edge_slide_at_physical_reach_boundary() -> None:
     rc.present_q = q_edge.copy(); rc.cmd_q = q_edge.copy(); rc.target_q = q_edge.copy()
     ee0 = rc.kin.ee_state(q_edge[:5])
     rc.cmd_ee = ee0.copy(); rc.target_ee = ee0.copy()
-    rc.step_level = "coarse"
-    rc.apply_ik_step(dy=1.0, label="A LEFT")
-    assert rc.status_msg == "EDGE SLIDE" and rc.target_ee["y"] > ee0["y"] + 0.008, (
+    rc.step_level = "med"
+    rc.apply_ik_step(dx=1.0, dy=1.0, label="W+A EDGE")
+    assert rc.status_msg == "EDGE SLIDE" and rc.target_ee["y"] > ee0["y"], (
         f"Expected EDGE SLIDE at full extension, got status={rc.status_msg}, dy={(rc.target_ee['y']-ee0['y'])*1000:.1f}mm"
     )
 

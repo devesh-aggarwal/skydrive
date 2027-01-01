@@ -201,7 +201,6 @@ class SessionRecorder:
                     "t": round(time.time() - self.started_ts, 4),
                     "ts": round(time.time(), 4),
                     "event": "state",
-                    "mode": st.get("mode"),
                     "step_level": st.get("step_level"),
                     "status": st.get("status"),
                     "moving": st.get("moving"),

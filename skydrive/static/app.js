@@ -1,10 +1,11 @@
 (() => {
   const RUN_ID = window.__SKYDRIVE_RUN_ID__ || "";
   let ws = null;
-  let mode = "ik";
   let torque = true;
   let macbookAvailable = false;
   let macbookEnabled = false;
+  let camsSwapped = false;
+  let reticleOn = true;
   let recordingState = { enabled: false, active: false };
   let allowReconnect = true;
   let toastTimer = null;
@@ -25,21 +26,6 @@
     k: { cmd: "ik_step", dgrip: -1, label: "K CLOSE" },
     o: { cmd: "set_gripper", value: 85, label: "O FULL OPEN" },
     c: { cmd: "set_gripper", value: 5, label: "C SHUT" },
-  };
-
-  const JOINT_KEYS = {
-    a: { cmd: "joint_step", joint: "shoulder_pan", dir: 1, label: "PAN+" },
-    d: { cmd: "joint_step", joint: "shoulder_pan", dir: -1, label: "PAN-" },
-    w: { cmd: "joint_step", joint: "shoulder_lift", dir: 1, label: "LIFT+" },
-    s: { cmd: "joint_step", joint: "shoulder_lift", dir: -1, label: "LIFT-" },
-    r: { cmd: "joint_step", joint: "elbow_flex", dir: 1, label: "ELBOW+" },
-    f: { cmd: "joint_step", joint: "elbow_flex", dir: -1, label: "ELBOW-" },
-    t: { cmd: "joint_step", joint: "wrist_flex", dir: 1, label: "WFLEX+" },
-    g: { cmd: "joint_step", joint: "wrist_flex", dir: -1, label: "WFLEX-" },
-    q: { cmd: "joint_step", joint: "wrist_roll", dir: -1, label: "WROLL-" },
-    e: { cmd: "joint_step", joint: "wrist_roll", dir: 1, label: "WROLL+" },
-    j: { cmd: "joint_step", joint: "gripper", dir: 1, label: "GRIP+" },
-    k: { cmd: "joint_step", joint: "gripper", dir: -1, label: "GRIP-" },
   };
 
   function showToast(text, kind = "info", durationMs = 1100) {
@@ -67,6 +53,27 @@
       return true;
     }
     return false;
+  }
+
+  function syncCamLabels() {
+    const tFixed = document.getElementById("title-fixed");
+    const tHand = document.getElementById("title-handeye");
+    const btnRetFixed = document.getElementById("btn-reticle-fixed");
+    const btnRetHand = document.getElementById("btn-reticle-handeye");
+    const retFixed = document.getElementById("reticle-fixed");
+    const retHand = document.getElementById("reticle-handeye");
+    if (!tFixed || !tHand) return;
+
+    tFixed.textContent = camsSwapped ? "HAND-EYE" : "OVERHEAD";
+    tHand.textContent = camsSwapped ? "OVERHEAD" : "HAND-EYE";
+
+    // Keep crosshair toggle & overlay on whichever panel is labeled HAND-EYE
+    btnRetFixed.classList.toggle("hidden", !camsSwapped);
+    btnRetHand.classList.toggle("hidden", camsSwapped);
+    btnRetFixed.classList.toggle("active", reticleOn);
+    btnRetHand.classList.toggle("active", reticleOn);
+    retFixed.classList.toggle("hidden", !(camsSwapped && reticleOn));
+    retHand.classList.toggle("hidden", !(!camsSwapped && reticleOn));
   }
 
   function syncMacbookPanel(enabled, available) {
@@ -100,36 +107,6 @@
     if (!modal || !btn) return;
     modal.classList.toggle("hidden", !visible);
     btn.classList.toggle("active", visible);
-  }
-
-  function triggerStop() {
-    stopAllHolds();
-    flashButton("btn-stop");
-    if (send({ cmd: "stop" })) {
-      showToast("STOPPED", "warn", 1000);
-    } else {
-      showToast("OFFLINE — STOP NOT SENT", "danger", 1800);
-    }
-  }
-
-  function triggerHome() {
-    stopAllHolds();
-    flashButton("btn-home");
-    if (send({ cmd: "home" })) {
-      showToast("MOVING TO HOME", "info", 1000);
-    } else {
-      showToast("OFFLINE", "danger", 1500);
-    }
-  }
-
-  function triggerPark() {
-    stopAllHolds();
-    flashButton("btn-park");
-    if (send({ cmd: "park" })) {
-      showToast("PARKING ARM", "info", 1200);
-    } else {
-      showToast("OFFLINE", "danger", 1500);
-    }
   }
 
   function formatDuration(sec) {
@@ -174,6 +151,36 @@
     }, 350);
   }
 
+  function triggerStop() {
+    stopAllHolds();
+    flashButton("btn-stop");
+    if (send({ cmd: "stop" })) {
+      showToast("STOPPED", "warn", 1000);
+    } else {
+      showToast("OFFLINE — STOP NOT SENT", "danger", 1800);
+    }
+  }
+
+  function triggerHome() {
+    stopAllHolds();
+    flashButton("btn-home");
+    if (send({ cmd: "home" })) {
+      showToast("MOVING TO HOME", "info", 1000);
+    } else {
+      showToast("OFFLINE", "danger", 1500);
+    }
+  }
+
+  function triggerPark() {
+    stopAllHolds();
+    flashButton("btn-park");
+    if (send({ cmd: "park" })) {
+      showToast("PARKING ARM", "info", 1200);
+    } else {
+      showToast("OFFLINE", "danger", 1500);
+    }
+  }
+
   function triggerQuit() {
     stopAllHolds();
     flashButton("btn-quit");
@@ -186,8 +193,7 @@
   }
 
   function flashKey(key) {
-    const scope = mode === "ik" ? "#controls-ik" : "#controls-joint";
-    document.querySelectorAll(`${scope} .key-btn[data-key="${key}"]`).forEach((btn) => {
+    document.querySelectorAll(`#controls-ik .key-btn[data-key="${key}"]`).forEach((btn) => {
       btn.classList.add("pressed");
       clearTimeout(btn._flashTimer);
       btn._flashTimer = setTimeout(() => btn.classList.remove("pressed"), 140);
@@ -195,8 +201,7 @@
   }
 
   function fireKey(key, scale = 1.0) {
-    const map = mode === "ik" ? IK_KEYS : JOINT_KEYS;
-    const base = map[key];
+    const base = IK_KEYS[key];
     if (!base) return false;
     flashKey(key);
     if (scale === 1.0) {
@@ -207,8 +212,6 @@
         if (base[f] !== undefined) scaled[f] = base[f] * scale;
       }
       send(scaled);
-    } else if (base.cmd === "joint_step") {
-      send({ ...base, dir: base.dir * scale });
     } else {
       send(base);
     }
@@ -221,7 +224,7 @@
     if (!fireKey(key, 1.0)) return;
     const entry = { delayId: null, intervalId: null, streamed: false };
     // Non-repeatable full open/shut commands don't stream on hold
-    if (mode === "ik" && (key === "o" || key === "c")) {
+    if (key === "o" || key === "c") {
       heldState.set(key, entry);
       return;
     }
@@ -273,9 +276,11 @@
     };
     ws.onclose = (ev) => {
       stopAllHolds();
-      const badge = document.getElementById("conn-badge");
-      badge.textContent = "OFFLINE";
-      badge.className = "badge badge-off";
+      const motionBadge = document.getElementById("motion-badge");
+      if (motionBadge) {
+        motionBadge.textContent = "OFFLINE";
+        motionBadge.className = "badge badge-off";
+      }
       if (ev.code === 4001) {
         allowReconnect = false;
         showToast("OLD SESSION — RELOAD OR CLOSE TAB", "danger", 0);
@@ -288,33 +293,29 @@
   }
 
   function renderState(s) {
-    const nextMode = s.mode || "ik";
-    if (nextMode !== mode) {
-      stopAllHolds();
-      mode = nextMode;
-    }
     const nextTorque = Boolean(s.torque);
     if (nextTorque !== torque) {
       stopAllHolds();
       torque = nextTorque;
     }
 
-    const badge = document.getElementById("conn-badge");
-    if (!s.connected) {
-      badge.textContent = "OFFLINE";
-      badge.className = "badge badge-off";
-    } else if (s.mock) {
-      badge.textContent = "SIM";
-      badge.className = "badge badge-sim";
-    } else {
-      badge.textContent = "LIVE";
-      badge.className = "badge badge-live";
-    }
-
     const motionBadge = document.getElementById("motion-badge");
-    if (!s.connected || !torque) {
-      motionBadge.textContent = "IDLE";
-      motionBadge.className = "badge badge-idle";
+    const statusText = String(s.status || "");
+    const isFault = /ERR|FAULT/.test(statusText);
+    const isWarn = /LIMIT|CONTACT|LAG|FLOOR/.test(statusText);
+
+    if (!s.connected) {
+      motionBadge.textContent = isFault ? statusText : "OFFLINE";
+      motionBadge.className = "badge badge-off";
+    } else if (isFault) {
+      motionBadge.textContent = statusText;
+      motionBadge.className = "badge badge-off";
+    } else if (!torque) {
+      motionBadge.textContent = "TORQUE OFF";
+      motionBadge.className = "badge badge-off";
+    } else if (isWarn) {
+      motionBadge.textContent = statusText;
+      motionBadge.className = "badge badge-moving";
     } else if (s.moving) {
       motionBadge.textContent = "MOVING";
       motionBadge.className = "badge badge-moving";
@@ -323,16 +324,6 @@
       motionBadge.className = "badge badge-settled";
     }
 
-    const statusEl = document.getElementById("status-msg");
-    statusEl.textContent = s.status || "";
-    statusEl.className =
-      "status-text" + (/LIMIT|ERR|OFF|STOP|FLOOR|LAG|FAULT|RELAX|CLAMP|CONTACT/.test(s.status || "") ? " warn" : "");
-
-    document.getElementById("btn-mode-ik").classList.toggle("active", mode === "ik");
-    document.getElementById("btn-mode-joint").classList.toggle("active", mode === "joint");
-    document.getElementById("controls-ik").classList.toggle("hidden", mode !== "ik");
-    document.getElementById("controls-joint").classList.toggle("hidden", mode !== "joint");
-
     document.querySelectorAll("[data-step]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.step === s.step_level);
     });
@@ -340,6 +331,11 @@
     const tBtn = document.getElementById("btn-torque");
     tBtn.textContent = torque ? "TORQUE: ON" : "TORQUE: OFF";
     tBtn.className = "action-btn " + (torque ? "action-on" : "action-off");
+
+    if (typeof s.cams_swapped === "boolean" && s.cams_swapped !== camsSwapped) {
+      camsSwapped = s.cams_swapped;
+      syncCamLabels();
+    }
 
     const mb = s.cameras && s.cameras.macbook;
     syncMacbookPanel(Boolean(mb && mb.enabled), Boolean(mb));
@@ -354,24 +350,6 @@
         recBadge.classList.add("hidden");
       }
     }
-
-    if (s.ee) {
-      document.getElementById("t-x").textContent = `${s.ee.x_mm.toFixed(0)}mm`;
-      document.getElementById("t-y").textContent = `${s.ee.y_mm.toFixed(0)}mm`;
-      document.getElementById("t-z").textContent = `${s.ee.z_mm.toFixed(0)}mm`;
-      document.getElementById("t-pitch").textContent = `${s.ee.pitch_deg.toFixed(0)}°`;
-      document.getElementById("t-roll").textContent = `${s.ee.roll_deg.toFixed(0)}°`;
-      document.getElementById("t-grip").textContent = `${s.ee.grip_pct.toFixed(0)}%`;
-    }
-
-    if (s.joints) {
-      document.getElementById("j-pan").textContent = `${s.joints.shoulder_pan.toFixed(0)}°`;
-      document.getElementById("j-lift").textContent = `${s.joints.shoulder_lift.toFixed(0)}°`;
-      document.getElementById("j-elbow").textContent = `${s.joints.elbow_flex.toFixed(0)}°`;
-      document.getElementById("j-wflex").textContent = `${s.joints.wrist_flex.toFixed(0)}°`;
-      document.getElementById("j-wroll").textContent = `${s.joints.wrist_roll.toFixed(0)}°`;
-      document.getElementById("j-grip").textContent = `${s.joints.gripper.toFixed(0)}%`;
-    }
   }
 
   // Keyboard bindings (intentionally avoids Esc — reserved by OpenAI Skydive)
@@ -381,12 +359,10 @@
     const k = ev.key.toLowerCase();
     if (k === "1") { send({ cmd: "set_step_level", level: "fine" }); return; }
     if (k === "2") { send({ cmd: "set_step_level", level: "med" }); return; }
-    if (k === "3") { send({ cmd: "set_step_level", level: "coarse" }); return; }
-    if (k === "m") { stopAllHolds(); send({ cmd: "set_mode", mode: mode === "ik" ? "joint" : "ik" }); return; }
     if (k === "h") { triggerHome(); return; }
     if (k === "p") { triggerPark(); return; }
     if (k === "x") { triggerStop(); return; }
-    if (IK_KEYS[k] || JOINT_KEYS[k]) {
+    if (IK_KEYS[k]) {
       ev.preventDefault();
       startHold(k);
     }
@@ -425,16 +401,25 @@
     btn.addEventListener("pointercancel", end);
   });
 
-  document.querySelectorAll("[data-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      stopAllHolds();
-      send({ cmd: "set_mode", mode: btn.dataset.mode });
-    });
-  });
-
   document.querySelectorAll("[data-step]").forEach((btn) => {
     btn.addEventListener("click", () => send({ cmd: "set_step_level", level: btn.dataset.step }));
   });
+
+  document.querySelectorAll("[data-swap-cams]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      camsSwapped = !camsSwapped;
+      syncCamLabels();
+      send({ cmd: "swap_cam_labels" });
+      showToast("SWAPPED CAMERA LABELS", "info", 900);
+    });
+  });
+
+  const toggleReticle = () => {
+    reticleOn = !reticleOn;
+    syncCamLabels();
+  };
+  document.getElementById("btn-reticle-fixed").addEventListener("click", toggleReticle);
+  document.getElementById("btn-reticle-handeye").addEventListener("click", toggleReticle);
 
   document.getElementById("btn-home").addEventListener("click", triggerHome);
   document.getElementById("btn-park").addEventListener("click", triggerPark);
@@ -466,10 +451,7 @@
   document.querySelectorAll("[data-rotate]").forEach((btn) => {
     btn.addEventListener("click", () => send({ cmd: "rotate_cam", cam: btn.dataset.rotate }));
   });
-  document.getElementById("btn-reticle").addEventListener("click", (ev) => {
-    const on = ev.currentTarget.classList.toggle("active");
-    document.getElementById("reticle").classList.toggle("hidden", !on);
-  });
 
+  syncCamLabels();
   connectWS();
 })();
