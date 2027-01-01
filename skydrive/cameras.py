@@ -40,6 +40,16 @@ def is_macbook_camera_name(name: str) -> bool:
     return any(good in low for good in _MACBOOK_INCLUDE)
 
 
+def is_iphone_camera_name(name: str) -> bool:
+    """Return True only for iPhone / iPad Continuity Camera (excluding Desk View and screen captures)."""
+    low = name.strip().lower()
+    if not low:
+        return False
+    if any(bad in low for bad in ("desk view", "capture screen", "virtual", "obs")):
+        return False
+    return "iphone" in low or "ipad" in low or "continuity" in low
+
+
 def _sort_avf_devices_for_opencv(devices: list[tuple[str, str, str]]) -> list[tuple[int, str, str, str]]:
     """Sort (unique_id, localized_name, model_id) by uniqueID ascending to match OpenCV CAP_AVFOUNDATION."""
     ordered = sorted(devices, key=lambda d: d[0])
@@ -106,6 +116,21 @@ def detect_macbook_camera() -> tuple[int, str] | None:
         return None
     for idx, dev_name in devices:
         if is_macbook_camera_name(dev_name):
+            return idx, dev_name
+    return None
+
+
+def detect_iphone_camera() -> tuple[int, str] | None:
+    """Detect the OpenCV CAP_AVFOUNDATION index of an iPhone/iPad Continuity Camera (never Desk View)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        devices = _list_avfoundation_cameras_objc()
+    except Exception as exc:
+        logger.warning("AVFoundation camera probe failed: %s", exc)
+        return None
+    for idx, dev_name in devices:
+        if is_iphone_camera_name(dev_name):
             return idx, dev_name
     return None
 
@@ -361,42 +386,45 @@ class CameraManager:
         w = self.workers.get(name)
         return w.rotate_90() if w else 0
 
-    def ensure_macbook_camera(
+    def ensure_extra_camera(
         self,
+        name: str,
         width: int = 640,
         height: int = 480,
         fps: int = 30,
         rotation_deg: int = 0,
     ) -> _CameraWorker | None:
-        """Re-detect built-in MacBook camera on demand (e.g. if lid was opened after startup)."""
+        """Re-detect optional 'macbook' or 'iphone' Continuity camera on demand."""
+        if name not in ("macbook", "iphone"):
+            return self.workers.get(name)
         if self.mock:
-            return self.workers.get("macbook")
-        detected = detect_macbook_camera()
+            return self.workers.get(name)
+        detected = detect_macbook_camera() if name == "macbook" else detect_iphone_camera()
         if detected is None:
             return None
-        mb_idx, mb_label = detected
-        existing = self.workers.get("macbook")
+        cam_idx, cam_label = detected
+        existing = self.workers.get(name)
         if existing is not None:
-            existing.spec.index_or_path = mb_idx
-            existing.spec.device_label = mb_label
+            existing.spec.index_or_path = cam_idx
+            existing.spec.device_label = cam_label
             return existing
         spec = CameraSpec(
-            "macbook",
-            mb_idx,
+            name,
+            cam_idx,
             width=width,
             height=height,
             fps=fps,
             rotation_deg=rotation_deg,
             enabled=False,
-            device_label=mb_label,
+            device_label=cam_label,
         )
         worker = _CameraWorker(spec, mock=False)
-        self.workers["macbook"] = worker
+        self.workers[name] = worker
         return worker
 
     def set_enabled(self, name: str, enabled: bool) -> bool:
-        if name == "macbook" and enabled and not self.mock:
-            w = self.ensure_macbook_camera()
+        if name in ("macbook", "iphone") and enabled and not self.mock:
+            w = self.ensure_extra_camera(name)
             if w is None:
                 return False
         else:

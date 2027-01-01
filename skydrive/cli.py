@@ -13,7 +13,7 @@ from pathlib import Path
 
 import uvicorn
 
-from .cameras import CameraManager, CameraSpec, detect_macbook_camera
+from .cameras import CameraManager, CameraSpec, detect_iphone_camera, detect_macbook_camera
 from .recorder import DEFAULT_RECORDINGS_DIR, SessionRecorder
 from .robot import RobotConfig, RobotController
 from .server import create_app
@@ -71,7 +71,12 @@ def main(argv: list[str] | None = None) -> None:
     fixed_rot = int(saved.get("cam_rot_fixed", 0)) % 360
     handeye_rot = int(saved.get("cam_rot_handeye", 0)) % 360
     macbook_rot = int(saved.get("cam_rot_macbook", 0)) % 360
-    macbook_enabled = bool(saved.get("macbook_cam_enabled", False))
+    iphone_rot = int(saved.get("cam_rot_iphone", 0)) % 360
+    extra_cam_mode = str(saved.get("extra_cam_mode", "macbook" if saved.get("macbook_cam_enabled") else "off"))
+    if extra_cam_mode not in ("off", "macbook", "iphone"):
+        extra_cam_mode = "off"
+    macbook_enabled = extra_cam_mode == "macbook"
+    iphone_enabled = extra_cam_mode == "iphone"
 
     robot_cfg = RobotConfig(
         port=args.port,
@@ -132,6 +137,36 @@ def main(argv: list[str] | None = None) -> None:
                         device_label=mb_label,
                     )
                 )
+
+    if args.mock or args.no_cameras:
+        cam_specs.append(
+            CameraSpec(
+                "iphone",
+                3,
+                args.width,
+                args.height,
+                args.fps,
+                rotation_deg=iphone_rot,
+                enabled=iphone_enabled,
+                device_label="iPhone Continuity (Sim)",
+            )
+        )
+    else:
+        detected_ip = detect_iphone_camera()
+        if detected_ip is not None:
+            ip_idx, ip_label = detected_ip
+            cam_specs.append(
+                CameraSpec(
+                    "iphone",
+                    ip_idx,
+                    args.width,
+                    args.height,
+                    args.fps,
+                    rotation_deg=iphone_rot,
+                    enabled=iphone_enabled,
+                    device_label=ip_label,
+                )
+            )
     cameras = CameraManager(cam_specs, mock=(args.mock or args.no_cameras))
     # Pre-open cameras on the main thread so macOS AVFoundation auth works cleanly
     cameras.preopen()

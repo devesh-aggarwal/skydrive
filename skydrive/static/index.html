@@ -20,7 +20,11 @@
         <button class="seg active" data-step="med"><kbd>2</kbd> MED</button>
       </div>
 
-      <button id="btn-macbook-cam" class="action-btn" title="Toggle built-in MacBook camera">MACBOOK CAM: OFF</button>
+      <div class="seg-group" role="group" aria-label="Third camera">
+        <button class="seg active" data-extra-cam="off">3RD: OFF</button>
+        <button class="seg" data-extra-cam="macbook">MACBOOK</button>
+        <button class="seg" data-extra-cam="iphone">IPHONE</button>
+      </div>
       <button id="btn-guide" class="action-btn action-info" title="Show instructions and tips for Skydive">GUIDE</button>
     </div>
 
@@ -121,15 +125,15 @@
       </div>
     </section>
 
-    <section id="panel-macbook" class="cam-panel hidden">
+    <section id="panel-extra" class="cam-panel hidden">
       <div class="cam-bar">
-        <span class="cam-title">MACBOOK</span>
+        <span id="title-extra" class="cam-title">MACBOOK</span>
         <div class="cam-tools">
-          <button class="mini-btn" data-rotate="macbook" title="Rotate image 90 deg">ROT</button>
+          <button id="btn-rotate-extra" class="mini-btn" data-rotate="macbook" title="Rotate image 90 deg">ROT</button>
         </div>
       </div>
       <div class="cam-frame">
-        <img id="img-macbook" alt="MacBook camera" />
+        <img id="img-extra" alt="Third camera" />
       </div>
     </section>
   </main>

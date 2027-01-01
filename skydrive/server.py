@@ -229,11 +229,23 @@ def create_app(
         elif cmd == "set_cam_enabled":
             cam = str(msg.get("cam", ""))
             enabled = bool(msg.get("enabled", False))
-            if cam == "macbook":
+            if cam in ("macbook", "iphone"):
                 actual = cameras.set_enabled(cam, enabled)
-                save_settings({"macbook_cam_enabled": actual})
+                save_settings({"extra_cam_mode": cam if actual else "off"})
             elif cam in cameras.workers:
                 cameras.set_enabled(cam, enabled)
+        elif cmd == "set_extra_cam":
+            target = str(msg.get("cam", "off"))
+            if target not in ("off", "macbook", "iphone"):
+                target = "off"
+            for other in ("macbook", "iphone"):
+                if other != target and other in cameras.workers:
+                    cameras.set_enabled(other, False)
+            if target == "off":
+                save_settings({"extra_cam_mode": "off"})
+            else:
+                actual = cameras.set_enabled(target, True)
+                save_settings({"extra_cam_mode": target if actual else "off"})
         elif cmd == "set_xy_yaw":
             yaw = _finite_float(msg.get("yaw_deg", 0.0)) % 360.0
             robot.set_xy_yaw(yaw)

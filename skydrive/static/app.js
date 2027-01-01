@@ -2,8 +2,7 @@
   const RUN_ID = window.__SKYDRIVE_RUN_ID__ || "";
   let ws = null;
   let torque = true;
-  let macbookAvailable = false;
-  let macbookEnabled = false;
+  let extraCam = "off"; // "off" | "macbook" | "iphone"
   let camsSwapped = false;
   let reticleOn = true;
   let recordingState = { enabled: false, active: false };
@@ -76,27 +75,35 @@
     retHand.classList.toggle("hidden", !(!camsSwapped && reticleOn));
   }
 
-  function syncMacbookPanel(enabled, available) {
-    const btn = document.getElementById("btn-macbook-cam");
-    const panel = document.getElementById("panel-macbook");
+  function syncExtraCamPanel(camerasObj) {
+    const panel = document.getElementById("panel-extra");
+    const title = document.getElementById("title-extra");
+    const rotBtn = document.getElementById("btn-rotate-extra");
     const grid = document.getElementById("cameras-grid");
-    const img = document.getElementById("img-macbook");
-    if (!btn || !panel || !grid || !img) return;
+    const img = document.getElementById("img-extra");
+    if (!panel || !title || !rotBtn || !grid || !img) return;
 
-    macbookAvailable = available;
-    const prevEnabled = macbookEnabled;
-    macbookEnabled = available && enabled;
+    const mbOn = Boolean(camerasObj && camerasObj.macbook && camerasObj.macbook.enabled);
+    const ipOn = Boolean(camerasObj && camerasObj.iphone && camerasObj.iphone.enabled);
+    const nextExtra = ipOn ? "iphone" : (mbOn ? "macbook" : "off");
+    const changed = nextExtra !== extraCam;
+    extraCam = nextExtra;
 
-    btn.disabled = false;
-    btn.textContent = macbookEnabled ? "MACBOOK CAM: ON" : "MACBOOK CAM: OFF";
-    btn.classList.toggle("active", macbookEnabled);
+    document.querySelectorAll("[data-extra-cam]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.extraCam === extraCam);
+    });
 
-    panel.classList.toggle("hidden", !macbookEnabled);
-    grid.classList.toggle("three-cams", macbookEnabled);
+    const active = extraCam !== "off";
+    panel.classList.toggle("hidden", !active);
+    grid.classList.toggle("three-cams", active);
 
-    if (macbookEnabled && (!prevEnabled || !img.getAttribute("src"))) {
-      img.src = `/stream/macbook?t=${Date.now()}`;
-    } else if (!macbookEnabled && img.getAttribute("src")) {
+    if (active) {
+      title.textContent = extraCam === "iphone" ? "IPHONE (CONTINUITY)" : "MACBOOK";
+      rotBtn.dataset.rotate = extraCam;
+      if (changed || !img.getAttribute("src")) {
+        img.src = `/stream/${extraCam}?t=${Date.now()}`;
+      }
+    } else if (img.getAttribute("src")) {
       img.removeAttribute("src");
     }
   }
@@ -327,8 +334,7 @@
       syncCamLabels();
     }
 
-    const mb = s.cameras && s.cameras.macbook;
-    syncMacbookPanel(Boolean(mb && mb.enabled), Boolean(mb));
+    syncExtraCamPanel(s.cameras);
 
     recordingState = s.recording || { enabled: false, active: false };
     const recBadge = document.getElementById("rec-badge");
@@ -423,10 +429,13 @@
     stopAllHolds();
     send({ cmd: "set_torque", enabled: !torque });
   });
-  document.getElementById("btn-macbook-cam").addEventListener("click", () => {
-    const next = !macbookEnabled;
-    send({ cmd: "set_cam_enabled", cam: "macbook", enabled: next });
-    showToast(next ? "ENABLING MACBOOK CAMERA..." : "MACBOOK CAMERA OFF", "info", 1000);
+  document.querySelectorAll("[data-extra-cam]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.extraCam;
+      send({ cmd: "set_extra_cam", cam: target });
+      const labels = { off: "3RD CAMERA OFF", macbook: "SWITCHING TO MACBOOK CAMERA...", iphone: "SWITCHING TO IPHONE CONTINUITY CAMERA..." };
+      showToast(labels[target] || "3RD CAMERA UPDATED", "info", 1100);
+    });
   });
   document.getElementById("btn-guide").addEventListener("click", () => {
     const modal = document.getElementById("guide-modal");
