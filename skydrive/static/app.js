@@ -4,7 +4,8 @@
   let torque = true;
   let extraCam = "off"; // "off" | "macbook" | "iphone"
   let pianoMode = false;
-  let strikeDepthMm = 24;
+  let whiteDepthMm = 36;
+  let blackDepthMm = 24;
   let camsSwapped = false;
   let reticleOn = true;
   let recordingState = { enabled: false, active: false };
@@ -347,9 +348,12 @@
       pBar.classList.toggle("hidden", !pianoMode);
     }
     if (s.piano_cal) {
-      strikeDepthMm = Math.round(Number(s.piano_cal.strike_depth_mm || 24));
-      const dEl = document.getElementById("depth-val");
-      if (dEl) dEl.textContent = `${strikeDepthMm}mm`;
+      whiteDepthMm = Math.round(Number(s.piano_cal.white_depth_mm || 36));
+      blackDepthMm = Math.round(Number(s.piano_cal.black_depth_mm || 24));
+      const wdEl = document.getElementById("wdepth-val");
+      if (wdEl) wdEl.textContent = `${whiteDepthMm}`;
+      const bdEl = document.getElementById("bdepth-val");
+      if (bdEl) bdEl.textContent = `${blackDepthMm}`;
       const calBadge = document.getElementById("piano-cal-badge");
       const calibrated = Boolean(s.piano_cal.calibrated);
       if (calBadge) {
@@ -385,8 +389,15 @@
     if (ev.code === "Space" && pianoMode) {
       ev.preventDefault();
       stopAllHolds();
-      flashButton("btn-strike");
-      send({ cmd: "piano_strike" });
+      flashButton("btn-strike-white");
+      send({ cmd: "piano_strike", key_type: "white" });
+      return;
+    }
+    if (k === "b" && pianoMode) {
+      ev.preventDefault();
+      stopAllHolds();
+      flashButton("btn-strike-black");
+      send({ cmd: "piano_strike", key_type: "black" });
       return;
     }
     if (IK_KEYS[k]) {
@@ -475,10 +486,15 @@
     send({ cmd: "set_piano_mode", enabled: next });
     showToast(next ? "PIANO MODE ON (V2 FINGER OFFSET)" : "PIANO MODE OFF", "info", 1100);
   });
-  document.getElementById("btn-strike").addEventListener("click", () => {
+  document.getElementById("btn-strike-white").addEventListener("click", () => {
     stopAllHolds();
-    flashButton("btn-strike");
-    send({ cmd: "piano_strike" });
+    flashButton("btn-strike-white");
+    send({ cmd: "piano_strike", key_type: "white" });
+  });
+  document.getElementById("btn-strike-black").addEventListener("click", () => {
+    stopAllHolds();
+    flashButton("btn-strike-black");
+    send({ cmd: "piano_strike", key_type: "black" });
   });
   document.getElementById("btn-set-c4").addEventListener("click", () => {
     send({ cmd: "piano_calibrate", key: "C4" });
@@ -488,11 +504,17 @@
     send({ cmd: "piano_calibrate", key: "C5" });
     showToast("SAVED C5 HOVER POSITION", "info", 1100);
   });
-  document.getElementById("btn-depth-minus").addEventListener("click", () => {
-    send({ cmd: "piano_depth", depth_mm: Math.max(10, strikeDepthMm - 2) });
+  document.getElementById("btn-wdepth-minus").addEventListener("click", () => {
+    send({ cmd: "piano_depth", key_type: "white", depth_mm: Math.max(10, whiteDepthMm - 2) });
   });
-  document.getElementById("btn-depth-plus").addEventListener("click", () => {
-    send({ cmd: "piano_depth", depth_mm: Math.min(45, strikeDepthMm + 2) });
+  document.getElementById("btn-wdepth-plus").addEventListener("click", () => {
+    send({ cmd: "piano_depth", key_type: "white", depth_mm: Math.min(50, whiteDepthMm + 2) });
+  });
+  document.getElementById("btn-bdepth-minus").addEventListener("click", () => {
+    send({ cmd: "piano_depth", key_type: "black", depth_mm: Math.max(8, blackDepthMm - 2) });
+  });
+  document.getElementById("btn-bdepth-plus").addEventListener("click", () => {
+    send({ cmd: "piano_depth", key_type: "black", depth_mm: Math.min(40, blackDepthMm + 2) });
   });
   document.querySelectorAll(".pkey").forEach((btn) => {
     btn.addEventListener("click", () => {

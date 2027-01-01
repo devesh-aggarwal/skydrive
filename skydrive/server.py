@@ -239,15 +239,17 @@ def create_app(
             actual = robot.set_piano_mode(bool(msg.get("enabled", False)))
             save_settings({"piano_mode": actual})
         elif cmd == "piano_strike":
+            key_type = "black" if str(msg.get("key_type", "white")).lower() == "black" else "white"
             raw_d = msg.get("depth_mm")
-            depth_mm = None if raw_d is None else _finite_float(raw_d, 24.0)
+            depth_mm = None if raw_d is None else _finite_float(raw_d, 32.0 if key_type == "white" else 18.0)
             hold_ms = _finite_float(msg.get("hold_ms", 120.0), 120.0)
-            robot.strike_key(depth_mm=depth_mm, hold_ms=hold_ms)
+            robot.strike_key(key_type=key_type, depth_mm=depth_mm, hold_ms=hold_ms)
         elif cmd == "piano_calibrate":
             cal = robot.set_piano_calibration_point(str(msg.get("key", "")))
             save_settings({"piano_cal": cal, "piano_mode": robot.piano_mode})
         elif cmd == "piano_depth":
-            d = robot.set_strike_depth_mm(_finite_float(msg.get("depth_mm", 24.0), 24.0))
+            key_type = "black" if str(msg.get("key_type", "white")).lower() == "black" else "white"
+            robot.set_strike_depth_mm(_finite_float(msg.get("depth_mm", 32.0), 32.0), key_type=key_type)
             save_settings({"piano_cal": robot.piano_cal.to_dict()})
         elif cmd == "piano_play":
             notes = msg.get("notes")

@@ -116,6 +116,7 @@ class RobotController:
         self._last_written_goal_q: np.ndarray | None = None
         self.cmd_ee: dict[str, float] = self.kin.ee_state(HOME_Q[:5])
         self.target_ee: dict[str, float] = self.kin.ee_state(HOME_Q[:5])
+        self._locked_z_m: float = float(self.target_ee["z"])
         self._interp_space: str = "joint"  # "cartesian" | "joint"
         self._vel_ramp: float = 0.0
         self._cmd_epoch: int = 0
@@ -163,6 +164,7 @@ class RobotController:
                 ee = self.kin.ee_state(self.present_q[:5])
                 self.cmd_ee = ee.copy()
                 self.target_ee = ee.copy()
+                self._locked_z_m = float(ee["z"])
                 self._interp_space = "joint"
                 self._cmd_epoch += 1
                 self.status_msg = "SIM READY"
@@ -201,6 +203,7 @@ class RobotController:
             ee = self.kin.ee_state(q[:5])
             self.cmd_ee = ee.copy()
             self.target_ee = ee.copy()
+            self._locked_z_m = float(ee["z"])
             self._interp_space = "joint"
             self._cmd_epoch += 1
             self.status_msg = "LIVE"
@@ -575,11 +578,14 @@ class RobotController:
             )
 
             # Hold integral gravity trim frozen during motion; integrate only outside
-            # TRIM_DEADBAND_DEG when settled & low velocity so stiction never causes hunting/jitter.
+            # deadband when settled & low velocity so stiction never causes hunting/jitter.
+            # In Piano Mode, use a tighter 0.35 deg deadband & faster gain to eliminate Z sag.
+            deadband = 0.35 if self.piano_mode else TRIM_DEADBAND_DEG
             err_from_cmd = cmd_q - measured
-            deadband_err = np.sign(err_from_cmd) * np.maximum(np.abs(err_from_cmd) - TRIM_DEADBAND_DEG, 0.0)
+            deadband_err = np.sign(err_from_cmd) * np.maximum(np.abs(err_from_cmd) - deadband, 0.0)
             at_target = (np.abs(tgt - cmd_q) < 1.0) & (meas_vel < 12.0)
-            trim_rate = np.where(at_target, 0.45 * deadband_err * dt, 0.0)
+            gain = 1.10 if self.piano_mode else 0.45
+            trim_rate = np.where(at_target, gain * deadband_err * dt, 0.0)
             prev_trim = trim_q
             trim_q = np.clip(trim_q + trim_rate, -MAX_TRIM_DEG, MAX_TRIM_DEG)
             if pressing_down:
@@ -743,7 +749,11 @@ class RobotController:
                 # Bound held-key target backlog to at most 30mm ahead of cmd_ee
                 cand_x = cur_ee["x"] + rx
                 cand_y = cur_ee["y"] + ry
-                cand_z = cur_ee["z"] + rz
+                # Keep Z locked to _locked_z_m during pure XY (W/A/S/D) moves so height NEVER drifts!
+                if rz == 0.0 and dpitch == 0.0 and droll == 0.0:
+                    cand_z = self._locked_z_m
+                else:
+                    cand_z = cur_ee["z"] + rz
                 lead_vec = np.array(
                     [cand_x - cmd_ee["x"], cand_y - cmd_ee["y"], cand_z - cmd_ee["z"]], dtype=np.float64
                 )
@@ -753,7 +763,8 @@ class RobotController:
                     lead_vec *= max_backlog_m / lead_dist
                     cand_x = cmd_ee["x"] + float(lead_vec[0])
                     cand_y = cmd_ee["y"] + float(lead_vec[1])
-                    cand_z = cmd_ee["z"] + float(lead_vec[2])
+                    if rz != 0.0:
+                        cand_z = cmd_ee["z"] + float(lead_vec[2])
 
                 cur_x, cur_y, cur_z = cur_ee["x"], cur_ee["y"], cur_ee["z"]
                 cur_r = math.hypot(cur_x, cur_y)
@@ -945,6 +956,8 @@ class RobotController:
                         self._interp_space = "cartesian"
                         self.target_q[:5] = chosen_q
                         self.target_ee = self.kin.ee_state(chosen_q)
+                        if rz != 0.0 or dpitch != 0.0:
+                            self._locked_z_m = float(self.target_ee["z"])
                         self._cmd_epoch += 1
                         self.status_msg = status
                 else:
@@ -992,6 +1005,7 @@ class RobotController:
             self.cmd_q = hold_q.copy()
             self.cmd_ee = ee.copy()
             self.target_ee = ee.copy()
+            self._locked_z_m = float(ee["z"])
             self._vel_ramp = 0.0
             self._smooth_vel_deg_s = np.zeros(6, dtype=np.float64)
             self._last_written_goal_q = None
@@ -1010,6 +1024,7 @@ class RobotController:
             self.target_q = self.cmd_q.copy()
             self.cmd_ee = ee.copy()
             self.target_ee = ee.copy()
+            self._locked_z_m = float(ee["z"])
             self._vel_ramp = 0.0
             self._smooth_vel_deg_s = np.zeros(6, dtype=np.float64)
             self._last_written_goal_q = None
@@ -1052,13 +1067,15 @@ class RobotController:
             return self.z_min_m
 
     def set_piano_mode(self, enabled: bool) -> bool:
-        """Toggle Piano Mode (v2 finger tool offset + key-square wrist_roll tracking)."""
+        """Toggle Piano Mode (v2 finger tool offset + key-square wrist_roll + stiffer Z-hold)."""
         with self._lock:
             self.piano_mode = bool(enabled)
             offset = PIANO_V2_TOOL_OFFSET_M if self.piano_mode else (0.0, 0.0, 0.0)
             self.kin.set_tool_offset(offset)
             self.cmd_ee = self.kin.ee_state(self.cmd_q[:5])
             self.target_ee = self.kin.ee_state(self.target_q[:5])
+            self._locked_z_m = float(self.target_ee["z"])
+            self._pending_p_coeff = 28 if self.piano_mode else 16
             self.status_msg = "PIANO MODE" if self.piano_mode else "LIVE"
             return self.piano_mode
 
@@ -1085,10 +1102,13 @@ class RobotController:
                 self.status_msg = "CAL CLEARED"
             return self.piano_cal.to_dict()
 
-    def set_strike_depth_mm(self, depth_mm: float) -> float:
+    def set_strike_depth_mm(self, depth_mm: float, key_type: str = "white") -> float:
         with self._lock:
-            self.piano_cal.strike_depth_m = float(np.clip(depth_mm / 1000.0, 0.010, 0.045))
-            return round(self.piano_cal.strike_depth_m * 1000.0, 1)
+            if key_type == "black":
+                self.piano_cal.black_depth_m = float(np.clip(depth_mm / 1000.0, 0.008, 0.040))
+                return round(self.piano_cal.black_depth_m * 1000.0, 1)
+            self.piano_cal.white_depth_m = float(np.clip(depth_mm / 1000.0, 0.010, 0.050))
+            return round(self.piano_cal.white_depth_m * 1000.0, 1)
 
     def _solve_piano_pose(self, target_xyz: np.ndarray, ref_q5: np.ndarray, pitch_deg: float) -> np.ndarray | None:
         """Solve vertical finger-tip IK with automatic key-square wrist_roll and zero horizontal glide."""
@@ -1145,18 +1165,21 @@ class RobotController:
             time.sleep(0.012)
         return not self._piano_cancel.is_set()
 
-    def _execute_strike_sync(self, depth_m: float, hold_s: float = 0.12) -> bool:
-        """Crisp, high-velocity, strictly vertical keystrike and rebound at the current finger XY."""
+    def _execute_strike_sync(self, depth_m: float, hold_s: float = 0.12, hover_z_override: float | None = None) -> bool:
+        """Crisp, high-velocity, strictly vertical keystrike and rebound anchored to _locked_z_m (zero ratcheting)."""
+        base_p = 28 if self.piano_mode else 16
         with self._lock:
             if not self.connected or not self.torque_enabled or self._faulted or self._shutting_down:
                 return False
-            ref_q5 = self.cmd_q[:5].copy()
+            ref_q5 = self.target_q[:5].copy()
             hover_ee = self.kin.ee_state(ref_q5)
-            hover_xyz = np.array([hover_ee["x"], hover_ee["y"], hover_ee["z"]], dtype=np.float64)
+            # ALWAYS anchor hover Z to _locked_z_m (or explicit calibration hover_z) so strikes NEVER ratchet down!
+            anchor_z = self._locked_z_m if hover_z_override is None else float(hover_z_override)
+            hover_xyz = np.array([hover_ee["x"], hover_ee["y"], anchor_z], dtype=np.float64)
             pitch = float(np.clip(hover_ee["pitch_deg"], -90.0, -76.0))
 
         down_xyz = hover_xyz.copy()
-        down_xyz[2] -= float(np.clip(depth_m, 0.008, 0.045))
+        down_xyz[2] -= float(np.clip(depth_m, 0.008, 0.050))
 
         q_sol = self._solve_piano_pose(hover_xyz, ref_q5, pitch)
         q_hover = ref_q5 if q_sol is None else q_sol
@@ -1172,9 +1195,9 @@ class RobotController:
                 self.status_msg = "STRIKING"
                 self.last_action = "STRIKE"
                 self.last_action_ts = time.time()
-                self._command_pose_unlocked(q_down, slew_deg_s=260.0, lin_m_s=0.55, p_coeff=28)
+                self._command_pose_unlocked(q_down, slew_deg_s=280.0, lin_m_s=0.60, p_coeff=36)
             self._wake_event.set()
-            self._wait_piano_pose(q_down, tol_deg=3.5, timeout_s=0.30)
+            self._wait_piano_pose(q_down, tol_deg=3.5, timeout_s=0.32)
             if self._piano_cancel.is_set():
                 return False
 
@@ -1184,12 +1207,13 @@ class RobotController:
             if self._piano_cancel.is_set():
                 return False
 
-            # 3) Clean rebound back to hover
+            # 3) Clean rebound ALL THE WAY back to anchored hover_z (tighter tol + longer timeout so it never exits low!)
             with self._lock:
-                self._command_pose_unlocked(q_hover, slew_deg_s=220.0, lin_m_s=0.45, p_coeff=16)
+                self._command_pose_unlocked(q_hover, slew_deg_s=230.0, lin_m_s=0.48, p_coeff=base_p)
             self._wake_event.set()
-            self._wait_piano_pose(q_hover, tol_deg=3.0, timeout_s=0.35)
+            self._wait_piano_pose(q_hover, tol_deg=1.8, timeout_s=0.55)
             with self._lock:
+                self._locked_z_m = float(anchor_z)
                 if self.status_msg == "STRIKING":
                     self.status_msg = "OK"
             return not self._piano_cancel.is_set()
@@ -1197,7 +1221,7 @@ class RobotController:
             with self._lock:
                 self._slew_rate_deg_s = float(self.cfg.max_deg_per_sec)
                 self._lin_speed_m_s = float(self.cfg.max_lin_m_per_sec)
-                self._pending_p_coeff = 16
+                self._pending_p_coeff = base_p
             self._wake_event.set()
 
     def _launch_piano_task(self, target_fn) -> bool:
@@ -1229,25 +1253,25 @@ class RobotController:
         self._piano_thread.start()
         return True
 
-    def strike_key(self, depth_mm: float | None = None, hold_ms: float = 120.0) -> bool:
-        """Async crisp vertical strike-and-rebound at the current finger position."""
-        depth_m = self.piano_cal.strike_depth_m if depth_mm is None else float(depth_mm) / 1000.0
+    def strike_key(self, key_type: str = "white", depth_mm: float | None = None, hold_ms: float = 120.0) -> bool:
+        """Async crisp vertical strike-and-rebound ('white' = deeper, 'black' = shallower from safe hover)."""
+        depth_m = self.piano_cal.strike_depth_for(key_type) if depth_mm is None else float(depth_mm) / 1000.0
         return self._launch_piano_task(lambda: self._execute_strike_sync(depth_m, hold_s=max(0.03, hold_ms / 1000.0)))
 
     def play_notes(self, notes: list[str], bpm: float = 95.0, depth_mm: float | None = None) -> bool:
-        """Async move-and-strike sequence for calibrated piano notes (e.g. ['C4', 'E4', 'G4'])."""
+        """Async move-and-strike sequence for calibrated piano notes (auto white/black strike depths)."""
         if not notes:
             return False
         if not self.piano_cal.is_calibrated:
             with self._lock:
                 self.status_msg = "CALIBRATE C4 & C5"
             return False
-        depth_m = self.piano_cal.strike_depth_m if depth_mm is None else float(depth_mm) / 1000.0
         beat_s = 60.0 / float(np.clip(bpm, 30.0, 220.0))
 
         def _seq() -> None:
             if not self.piano_mode:
                 self.set_piano_mode(True)
+            base_p = 28 if self.piano_mode else 16
             for raw in notes:
                 if self._piano_cancel.is_set():
                     return
@@ -1258,8 +1282,10 @@ class RobotController:
                 hover_xyz = self.piano_cal.note_hover_xyz(note)
                 if hover_xyz is None:
                     continue
+                key_type = "black" if self.piano_cal.note_is_black(note) else "white"
+                note_depth_m = self.piano_cal.strike_depth_for(key_type) if depth_mm is None else float(depth_mm) / 1000.0
                 with self._lock:
-                    ref_q5 = self.cmd_q[:5].copy()
+                    ref_q5 = self.target_q[:5].copy()
                 q_hover = self._solve_piano_pose(hover_xyz, ref_q5, PIANO_VERTICAL_PITCH_DEG)
                 if q_hover is None:
                     with self._lock:
@@ -1267,16 +1293,17 @@ class RobotController:
                     return
                 t_start = time.monotonic()
                 with self._lock:
+                    self._locked_z_m = float(hover_xyz[2])
                     self.status_msg = f"PLAY {note}"
                     self.last_action = f"NOTE {note}"
                     self.last_action_ts = time.time()
-                    self._command_pose_unlocked(q_hover, slew_deg_s=170.0, lin_m_s=0.35, p_coeff=16)
+                    self._command_pose_unlocked(q_hover, slew_deg_s=170.0, lin_m_s=0.35, p_coeff=base_p)
                 self._wake_event.set()
-                self._wait_piano_pose(q_hover, tol_deg=2.5, timeout_s=0.9)
+                self._wait_piano_pose(q_hover, tol_deg=2.2, timeout_s=0.9)
                 if self._piano_cancel.is_set():
                     return
                 hold_s = max(0.08, min(0.22, beat_s * 0.35))
-                self._execute_strike_sync(depth_m, hold_s=hold_s)
+                self._execute_strike_sync(note_depth_m, hold_s=hold_s, hover_z_override=float(hover_xyz[2]))
                 rem = beat_s - (time.monotonic() - t_start)
                 if rem > 0.02 and not self._piano_cancel.is_set():
                     self._piano_cancel.wait(timeout=rem)

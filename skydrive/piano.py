@@ -67,9 +67,10 @@ class PianoCalibration:
 
     c4_xyz: np.ndarray | None = None
     c5_xyz: np.ndarray | None = None
-    black_back_m: float = 0.036  # +X shift toward black keys (m)
-    black_up_m: float = 0.012    # +Z height of black key tops above white keys (m)
-    strike_depth_m: float = 0.024  # vertical downward travel from hover to bottom of keystroke (m)
+    black_back_m: float = 0.036    # +X shift toward black keys (m)
+    black_up_m: float = 0.000      # hover at SAME safe height above ALL keys (never clip black keys!)
+    white_depth_m: float = 0.036   # vertical downward travel from safe hover to bottom of white key (m)
+    black_depth_m: float = 0.024   # vertical downward travel from safe hover to bottom of black key (m)
 
     @property
     def is_calibrated(self) -> bool:
@@ -104,12 +105,20 @@ class PianoCalibration:
                 pos = pos + np.array([self.black_back_m, 0.0, self.black_up_m])
         return pos
 
+    def note_is_black(self, note: str) -> bool:
+        parsed = parse_note_name(note)
+        return bool(parsed and parsed[1])
+
+    def strike_depth_for(self, key_type: str = "white") -> float:
+        return self.black_depth_m if key_type == "black" else self.white_depth_m
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "calibrated": self.is_calibrated,
             "c4_xyz": None if self.c4_xyz is None else [round(float(v), 5) for v in self.c4_xyz],
             "c5_xyz": None if self.c5_xyz is None else [round(float(v), 5) for v in self.c5_xyz],
-            "strike_depth_mm": round(self.strike_depth_m * 1000.0, 1),
+            "white_depth_mm": round(self.white_depth_m * 1000.0, 1),
+            "black_depth_mm": round(self.black_depth_m * 1000.0, 1),
         }
 
     @classmethod
@@ -118,9 +127,11 @@ class PianoCalibration:
             return cls()
         c4 = data.get("c4_xyz")
         c5 = data.get("c5_xyz")
-        depth_mm = data.get("strike_depth_mm", 24.0)
+        white_mm = data.get("white_depth_mm", data.get("strike_depth_mm", 36.0))
+        black_mm = data.get("black_depth_mm", 24.0)
         return cls(
             c4_xyz=np.asarray(c4, dtype=np.float64) if isinstance(c4, list) and len(c4) == 3 else None,
             c5_xyz=np.asarray(c5, dtype=np.float64) if isinstance(c5, list) and len(c5) == 3 else None,
-            strike_depth_m=float(np.clip(float(depth_mm) / 1000.0, 0.010, 0.045)),
+            white_depth_m=float(np.clip(float(white_mm) / 1000.0, 0.010, 0.050)),
+            black_depth_m=float(np.clip(float(black_mm) / 1000.0, 0.008, 0.040)),
         )

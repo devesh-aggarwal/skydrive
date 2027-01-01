@@ -246,7 +246,7 @@ def test_edge_slide_at_physical_reach_boundary() -> None:
     q_edge = np.array([-45.0, 90.0, -75.9, -14.1, 0.0, 50.0], dtype=np.float64)
     rc.present_q = q_edge.copy(); rc.cmd_q = q_edge.copy(); rc.target_q = q_edge.copy()
     ee0 = rc.kin.ee_state(q_edge[:5])
-    rc.cmd_ee = ee0.copy(); rc.target_ee = ee0.copy()
+    rc.cmd_ee = ee0.copy(); rc.target_ee = ee0.copy(); rc._locked_z_m = ee0["z"]
     rc.step_level = "med"
     rc.apply_ik_step(dx=1.0, dy=1.0, label="W+A EDGE")
     assert rc.status_msg == "EDGE SLIDE" and rc.target_ee["y"] > ee0["y"], (

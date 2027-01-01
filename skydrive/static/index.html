@@ -189,15 +189,23 @@
 
       <div id="piano-bar" class="piano-bar hidden">
         <div class="piano-tools">
-          <button id="btn-strike" class="action-btn action-warn piano-strike-btn" title="Crisp vertical keystrike at current position">STRIKE <kbd>SPACE</kbd></button>
+          <button id="btn-strike-white" class="action-btn action-warn piano-strike-btn" title="Crisp vertical white-key strike (deeper)">WHITE <kbd>SPACE</kbd></button>
+          <button id="btn-strike-black" class="action-btn action-info piano-strike-btn" title="Crisp vertical black-key strike (shallower)">BLACK <kbd>B</kbd></button>
           <button id="btn-set-c4" class="action-btn" title="Save current hover position as C4">SET C4</button>
           <button id="btn-set-c5" class="action-btn" title="Save current hover position as C5">SET C5</button>
-          <div class="depth-ctrl" title="Vertical strike depth (mm)">
-            <button id="btn-depth-minus" class="mini-btn">-</button>
-            <span id="depth-val">24mm</span>
-            <button id="btn-depth-plus" class="mini-btn">+</button>
+          <div class="depth-ctrl" title="White-key strike depth (mm)">
+            <span>W</span>
+            <button id="btn-wdepth-minus" class="mini-btn">-</button>
+            <span id="wdepth-val">36</span>
+            <button id="btn-wdepth-plus" class="mini-btn">+</button>
           </div>
-          <span id="piano-cal-badge" class="badge badge-idle">UNCALIBRATED</span>
+          <div class="depth-ctrl" title="Black-key strike depth (mm)">
+            <span>B</span>
+            <button id="btn-bdepth-minus" class="mini-btn">-</button>
+            <span id="bdepth-val">24</span>
+            <button id="btn-bdepth-plus" class="mini-btn">+</button>
+          </div>
+          <span id="piano-cal-badge" class="badge badge-idle">SET C4 &amp; C5</span>
         </div>
         <div id="piano-keys" class="piano-keys" role="group" aria-label="Piano keyboard C4 to C5">
           <button class="pkey pkey-w" data-note="C4">C4</button>
