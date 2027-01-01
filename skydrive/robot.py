@@ -944,23 +944,6 @@ class RobotController:
                 self.last_action_ts = time.time()
         self._wake_event.set()
 
-    def go_home(self) -> None:
-        with self._lock:
-            if self._shutting_down or self._faulted:
-                return
-            if not self.connected or not self.torque_enabled:
-                self.status_msg = "TORQUE OFF"
-                return
-            home_goal = HOME_Q.copy()
-            home_goal[5] = float(self.target_q[5])  # preserve commanded grip so HOME never drops an object!
-            self._interp_space = "joint"
-            self.target_q = home_goal
-            self.target_ee = self.kin.ee_state(home_goal[:5])
-            self._cmd_epoch += 1
-            self.status_msg = "HOMING"
-            self.last_action = "HOME"
-            self.last_action_ts = time.time()
-
     def stop_motion(self) -> None:
         with self._lock:
             hold_q = np.clip(self.cmd_q, self.present_q - MAX_LEAD_DEG * 0.5, self.present_q + MAX_LEAD_DEG * 0.5)

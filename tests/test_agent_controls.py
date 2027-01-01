@@ -81,12 +81,9 @@ def test_agent_closed_loop_navigation_20_targets() -> None:
         ("very_far_right",    (0.350, -0.220, 0.060)),
     ]
 
-    rc = _make_rc()
     failures = []
     for name, (gx, gy, gz) in targets:
-        rc.go_home()
-        for _ in range(50):
-            rc._tick(0.02)
+        rc = _make_rc()
 
         for _step in range(80):
             ee = rc.kin.ee_state(rc.present_q[:5])

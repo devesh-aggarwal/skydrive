@@ -161,16 +161,6 @@
     }
   }
 
-  function triggerHome() {
-    stopAllHolds();
-    flashButton("btn-home");
-    if (send({ cmd: "home" })) {
-      showToast("MOVING TO HOME", "info", 1000);
-    } else {
-      showToast("OFFLINE", "danger", 1500);
-    }
-  }
-
   function triggerPark() {
     stopAllHolds();
     flashButton("btn-park");
@@ -359,7 +349,6 @@
     const k = ev.key.toLowerCase();
     if (k === "1") { send({ cmd: "set_step_level", level: "fine" }); return; }
     if (k === "2") { send({ cmd: "set_step_level", level: "med" }); return; }
-    if (k === "h") { triggerHome(); return; }
     if (k === "p") { triggerPark(); return; }
     if (k === "x") { triggerStop(); return; }
     if (IK_KEYS[k]) {
@@ -421,7 +410,6 @@
   document.getElementById("btn-reticle-fixed").addEventListener("click", toggleReticle);
   document.getElementById("btn-reticle-handeye").addEventListener("click", toggleReticle);
 
-  document.getElementById("btn-home").addEventListener("click", triggerHome);
   document.getElementById("btn-park").addEventListener("click", triggerPark);
   document.getElementById("btn-stop").addEventListener("click", triggerStop);
   document.getElementById("btn-quit").addEventListener("click", triggerQuit);

@@ -77,9 +77,6 @@ MUTANTS = [
      "if False and (rx != 0.0 or ry != 0.0):"),
 
     # --- robot.py: gripper preservation & release_hold & xy_yaw ---
-    ("robot_home_drops_grip", "skydrive/robot.py",
-     "home_goal[5] = float(self.target_q[5])",
-     "home_goal[5] = 50.0"),
     ("robot_park_drops_grip", "skydrive/robot.py",
      "park_goal[5] = float(self.target_q[5])",
      "park_goal[5] = 50.0"),

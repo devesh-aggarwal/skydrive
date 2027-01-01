@@ -197,8 +197,6 @@ def create_app(
             )
         elif cmd == "set_gripper":
             robot.set_gripper(_finite_float(msg.get("value", 50.0), 50.0), label=str(msg.get("label", ""))[:40])
-        elif cmd == "home":
-            robot.go_home()
         elif cmd == "park":
             robot.park()
         elif cmd == "stop":

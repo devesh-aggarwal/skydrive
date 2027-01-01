@@ -138,15 +138,12 @@ def test_instant_direction_reversal_after_held_key() -> None:
 
 
 def test_home_and_park_preserve_gripper_and_moving_tracks_grip() -> None:
-    """HOME and PARK must keep commanded grip squeeze (e.g. 5%), never opening to 50%."""
+    """PARK must keep commanded grip squeeze (e.g. 5%), never opening to 50%."""
     rc, bus = _make_hw_controller(HOME_Q.copy())
     rc.set_gripper(5.0, label="C SHUT")
     # While gripper is closing from 50 -> 5, moving must be True!
     assert rc.get_state()["moving"] is True
     _run_ticks(rc, bus, 50)
-
-    rc.go_home()
-    assert rc.target_q[5] == 5.0, f"HOME overwrote gripper target to {rc.target_q[5]}!"
 
     rc.park()
     assert rc.target_q[5] == 5.0, f"PARK overwrote gripper target to {rc.target_q[5]}!"
