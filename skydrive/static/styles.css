@@ -471,3 +471,81 @@ kbd {
 .guide-section li b {
   color: #ffffff;
 }
+
+/* Piano Mode Bar & Interactive Keyboard */
+.piano-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-left: 16px;
+  border-left: 2px solid #475569;
+}
+
+.piano-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.piano-strike-btn {
+  padding: 8px 14px;
+  font-size: 13px;
+  border-width: 2px;
+}
+
+.depth-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  background: #161f2e;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.piano-keys {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.pkey {
+  font-family: var(--sans);
+  font-weight: 800;
+  cursor: pointer;
+  border-radius: 4px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding-bottom: 6px;
+}
+
+.pkey-w {
+  width: 44px;
+  height: 76px;
+  background: #f8fafc;
+  color: #0f172a;
+  border: 2px solid #94a3b8;
+  font-size: 13px;
+}
+.pkey-w:hover { background: #e0f2fe; border-color: var(--accent); }
+.pkey-w:active { background: #38bdf8; color: #020617; }
+
+.pkey-b {
+  width: 34px;
+  height: 54px;
+  background: #0f172a;
+  color: #fde047;
+  border: 2px solid #475569;
+  font-size: 11px;
+  margin: 0 -10px 22px -10px;
+  z-index: 2;
+}
+.pkey-b:hover { background: #1e293b; border-color: var(--accent); }
+.pkey-b:active { background: #0284c7; color: #fff; }
+.pkey:disabled { opacity: 0.45; cursor: not-allowed; }
+

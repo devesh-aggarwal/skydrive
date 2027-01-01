@@ -14,6 +14,7 @@ from pathlib import Path
 import uvicorn
 
 from .cameras import CameraManager, CameraSpec, detect_iphone_camera, detect_macbook_camera
+from .piano import PianoCalibration
 from .recorder import DEFAULT_RECORDINGS_DIR, SessionRecorder
 from .robot import RobotConfig, RobotController
 from .server import create_app
@@ -87,6 +88,10 @@ def main(argv: list[str] | None = None) -> None:
         park_on_exit=not args.no_park,
     )
     robot = RobotController(robot_cfg)
+    if saved.get("piano_cal"):
+        robot.piano_cal = PianoCalibration.from_dict(saved.get("piano_cal"))
+    if saved.get("piano_mode"):
+        robot.set_piano_mode(True)
 
     cam_specs = [
         CameraSpec("fixed", _parse_cam_id(args.fixed_cam), args.width, args.height, args.fps, rotation_deg=fixed_rot),

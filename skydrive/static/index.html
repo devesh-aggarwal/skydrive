@@ -25,6 +25,7 @@
         <button class="seg" data-extra-cam="macbook">MACBOOK</button>
         <button class="seg" data-extra-cam="iphone">IPHONE</button>
       </div>
+      <button id="btn-piano-mode" class="action-btn" title="Toggle Piano Mode (v2 finger tool offset, key-square roll, crisp STRIKE & keyboard)">PIANO: OFF</button>
       <button id="btn-guide" class="action-btn action-info" title="Show instructions and tips for Skydive">GUIDE</button>
     </div>
 
@@ -183,6 +184,35 @@
           <button class="key-btn" data-key="k"><kbd>K</kbd><span>CLOSE</span></button>
           <button class="key-btn" data-key="o"><kbd>O</kbd><span>FULL</span></button>
           <button class="key-btn" data-key="c"><kbd>C</kbd><span>SHUT</span></button>
+        </div>
+      </div>
+
+      <div id="piano-bar" class="piano-bar hidden">
+        <div class="piano-tools">
+          <button id="btn-strike" class="action-btn action-warn piano-strike-btn" title="Crisp vertical keystrike at current position">STRIKE <kbd>SPACE</kbd></button>
+          <button id="btn-set-c4" class="action-btn" title="Save current hover position as C4">SET C4</button>
+          <button id="btn-set-c5" class="action-btn" title="Save current hover position as C5">SET C5</button>
+          <div class="depth-ctrl" title="Vertical strike depth (mm)">
+            <button id="btn-depth-minus" class="mini-btn">-</button>
+            <span id="depth-val">24mm</span>
+            <button id="btn-depth-plus" class="mini-btn">+</button>
+          </div>
+          <span id="piano-cal-badge" class="badge badge-idle">UNCALIBRATED</span>
+        </div>
+        <div id="piano-keys" class="piano-keys" role="group" aria-label="Piano keyboard C4 to C5">
+          <button class="pkey pkey-w" data-note="C4">C4</button>
+          <button class="pkey pkey-b" data-note="C#4">C#</button>
+          <button class="pkey pkey-w" data-note="D4">D4</button>
+          <button class="pkey pkey-b" data-note="D#4">D#</button>
+          <button class="pkey pkey-w" data-note="E4">E4</button>
+          <button class="pkey pkey-w" data-note="F4">F4</button>
+          <button class="pkey pkey-b" data-note="F#4">F#</button>
+          <button class="pkey pkey-w" data-note="G4">G4</button>
+          <button class="pkey pkey-b" data-note="G#4">G#</button>
+          <button class="pkey pkey-w" data-note="A4">A4</button>
+          <button class="pkey pkey-b" data-note="A#4">A#</button>
+          <button class="pkey pkey-w" data-note="B4">B4</button>
+          <button class="pkey pkey-w" data-note="C5">C5</button>
         </div>
       </div>
     </div>

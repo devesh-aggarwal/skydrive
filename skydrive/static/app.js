@@ -3,6 +3,8 @@
   let ws = null;
   let torque = true;
   let extraCam = "off"; // "off" | "macbook" | "iphone"
+  let pianoMode = false;
+  let strikeDepthMm = 24;
   let camsSwapped = false;
   let reticleOn = true;
   let recordingState = { enabled: false, active: false };
@@ -336,6 +338,29 @@
 
     syncExtraCamPanel(s.cameras);
 
+    pianoMode = Boolean(s.piano_mode);
+    const pBtn = document.getElementById("btn-piano-mode");
+    const pBar = document.getElementById("piano-bar");
+    if (pBtn && pBar) {
+      pBtn.textContent = pianoMode ? "PIANO: ON" : "PIANO: OFF";
+      pBtn.classList.toggle("active", pianoMode);
+      pBar.classList.toggle("hidden", !pianoMode);
+    }
+    if (s.piano_cal) {
+      strikeDepthMm = Math.round(Number(s.piano_cal.strike_depth_mm || 24));
+      const dEl = document.getElementById("depth-val");
+      if (dEl) dEl.textContent = `${strikeDepthMm}mm`;
+      const calBadge = document.getElementById("piano-cal-badge");
+      const calibrated = Boolean(s.piano_cal.calibrated);
+      if (calBadge) {
+        calBadge.textContent = calibrated ? "C4–C5 READY" : "SET C4 & C5";
+        calBadge.className = "badge " + (calibrated ? "badge-settled" : "badge-idle");
+      }
+      document.querySelectorAll(".pkey").forEach((k) => {
+        k.disabled = !calibrated || Boolean(s.piano_playing);
+      });
+    }
+
     recordingState = s.recording || { enabled: false, active: false };
     const recBadge = document.getElementById("rec-badge");
     if (recBadge) {
@@ -357,6 +382,13 @@
     if (k === "2") { send({ cmd: "set_step_level", level: "med" }); return; }
     if (k === "p") { triggerPark(); return; }
     if (k === "x") { triggerStop(); return; }
+    if (ev.code === "Space" && pianoMode) {
+      ev.preventDefault();
+      stopAllHolds();
+      flashButton("btn-strike");
+      send({ cmd: "piano_strike" });
+      return;
+    }
     if (IK_KEYS[k]) {
       ev.preventDefault();
       startHold(k);
@@ -435,6 +467,37 @@
       send({ cmd: "set_extra_cam", cam: target });
       const labels = { off: "3RD CAMERA OFF", macbook: "SWITCHING TO MACBOOK CAMERA...", iphone: "SWITCHING TO IPHONE CONTINUITY CAMERA..." };
       showToast(labels[target] || "3RD CAMERA UPDATED", "info", 1100);
+    });
+  });
+
+  document.getElementById("btn-piano-mode").addEventListener("click", () => {
+    const next = !pianoMode;
+    send({ cmd: "set_piano_mode", enabled: next });
+    showToast(next ? "PIANO MODE ON (V2 FINGER OFFSET)" : "PIANO MODE OFF", "info", 1100);
+  });
+  document.getElementById("btn-strike").addEventListener("click", () => {
+    stopAllHolds();
+    flashButton("btn-strike");
+    send({ cmd: "piano_strike" });
+  });
+  document.getElementById("btn-set-c4").addEventListener("click", () => {
+    send({ cmd: "piano_calibrate", key: "C4" });
+    showToast("SAVED C4 HOVER POSITION", "info", 1100);
+  });
+  document.getElementById("btn-set-c5").addEventListener("click", () => {
+    send({ cmd: "piano_calibrate", key: "C5" });
+    showToast("SAVED C5 HOVER POSITION", "info", 1100);
+  });
+  document.getElementById("btn-depth-minus").addEventListener("click", () => {
+    send({ cmd: "piano_depth", depth_mm: Math.max(10, strikeDepthMm - 2) });
+  });
+  document.getElementById("btn-depth-plus").addEventListener("click", () => {
+    send({ cmd: "piano_depth", depth_mm: Math.min(45, strikeDepthMm + 2) });
+  });
+  document.querySelectorAll(".pkey").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const note = btn.dataset.note;
+      if (note) send({ cmd: "piano_play", notes: [note] });
     });
   });
   document.getElementById("btn-guide").addEventListener("click", () => {

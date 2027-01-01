@@ -1,0 +1,126 @@
+"""Piano keyboard geometry, 2-key calibration (C4 & C5), and note-to-3D-pose mapping."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+# v2 slim single-note piano finger tip offset in gripper_frame_link (meters)
+PIANO_V2_TOOL_OFFSET_M: tuple[float, float, float] = (-0.0079, 0.0, 0.0696)
+
+# Wrist roll offset (deg) so the 6.5mm slim finger stays square to piano keys:
+# wrist_roll = shoulder_pan + PIANO_WRIST_ROLL_OFFSET_DEG
+PIANO_WRIST_ROLL_OFFSET_DEG: float = 2.8
+
+# Physical vertical pitch in URDF convention for v2 piano finger (-85 deg = dead vertical)
+PIANO_VERTICAL_PITCH_DEG: float = -85.0
+
+# White-key fractional positions along the octave from C (0.0) to next C (7.0).
+# Black keys sit between their adjacent white keys and further back (+X) & higher (+Z).
+_NOTE_OFFSETS: dict[str, tuple[float, bool]] = {
+    "C": (0.0, False),
+    "C#": (0.55, True),
+    "DB": (0.55, True),
+    "D": (1.0, False),
+    "D#": (1.45, True),
+    "EB": (1.45, True),
+    "E": (2.0, False),
+    "F": (3.0, False),
+    "F#": (3.55, True),
+    "GB": (3.55, True),
+    "G": (4.0, False),
+    "G#": (4.50, True),
+    "AB": (4.50, True),
+    "A": (5.0, False),
+    "A#": (5.45, True),
+    "BB": (5.45, True),
+    "B": (6.0, False),
+}
+
+# Default playable keyboard range shown in the UI
+UI_NOTES: tuple[str, ...] = (
+    "C4", "C#4", "D4", "D#4", "E4", "F4", "F#4", "G4", "G#4", "A4", "A#4", "B4", "C5",
+)
+
+
+def parse_note_name(note: str) -> tuple[float, bool] | None:
+    """Parse e.g. 'C4', 'F#4', 'Bb4' -> (white_key_index_from_C4, is_black)."""
+    s = note.strip().upper()
+    if len(s) < 2:
+        return None
+    if not s[-1].isdigit():
+        return None
+    octave = int(s[-1])
+    name = s[:-1]
+    if name not in _NOTE_OFFSETS:
+        return None
+    frac, is_black = _NOTE_OFFSETS[name]
+    return (octave - 4) * 7.0 + frac, is_black
+
+
+@dataclass
+class PianoCalibration:
+    """2-key piano calibration from hover poses above C4 and C5 (in base_link meters)."""
+
+    c4_xyz: np.ndarray | None = None
+    c5_xyz: np.ndarray | None = None
+    black_back_m: float = 0.036  # +X shift toward black keys (m)
+    black_up_m: float = 0.012    # +Z height of black key tops above white keys (m)
+    strike_depth_m: float = 0.024  # vertical downward travel from hover to bottom of keystroke (m)
+
+    @property
+    def is_calibrated(self) -> bool:
+        if self.c4_xyz is None or self.c5_xyz is None:
+            return False
+        return float(np.linalg.norm(self.c5_xyz - self.c4_xyz)) >= 0.05
+
+    def note_hover_xyz(self, note: str) -> np.ndarray | None:
+        """Return 3D hover position (m) for the given note (e.g. 'E4', 'F#4')."""
+        if not self.is_calibrated or self.c4_xyz is None or self.c5_xyz is None:
+            return None
+        parsed = parse_note_name(note)
+        if parsed is None:
+            return None
+        idx_from_c4, is_black = parsed
+        vec = self.c5_xyz - self.c4_xyz
+        # t = 0 at C4, t = 1 at C5 (7 white keys)
+        t = idx_from_c4 / 7.0
+        pos = self.c4_xyz + t * vec
+        if is_black:
+            # Perpendicular horizontal unit vector pointing away from robot base (+X direction)
+            horiz = np.array([vec[0], vec[1]], dtype=np.float64)
+            hnorm = float(np.linalg.norm(horiz))
+            if hnorm > 1e-6:
+                u_right = horiz / hnorm
+                # Rotate 90 deg in XY plane, pick the side with positive X (toward piano fallboard)
+                cand = np.array([-u_right[1], u_right[0]], dtype=np.float64)
+                if cand[0] < 0.0:
+                    cand = -cand
+                pos = pos + np.array([cand[0] * self.black_back_m, cand[1] * self.black_back_m, self.black_up_m])
+            else:
+                pos = pos + np.array([self.black_back_m, 0.0, self.black_up_m])
+        return pos
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "calibrated": self.is_calibrated,
+            "c4_xyz": None if self.c4_xyz is None else [round(float(v), 5) for v in self.c4_xyz],
+            "c5_xyz": None if self.c5_xyz is None else [round(float(v), 5) for v in self.c5_xyz],
+            "strike_depth_mm": round(self.strike_depth_m * 1000.0, 1),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> PianoCalibration:
+        if not isinstance(data, dict):
+            return cls()
+        c4 = data.get("c4_xyz")
+        c5 = data.get("c5_xyz")
+        depth_mm = data.get("strike_depth_mm", 24.0)
+        return cls(
+            c4_xyz=np.asarray(c4, dtype=np.float64) if isinstance(c4, list) and len(c4) == 3 else None,
+            c5_xyz=np.asarray(c5, dtype=np.float64) if isinstance(c5, list) and len(c5) == 3 else None,
+            strike_depth_m=float(np.clip(float(depth_mm) / 1000.0, 0.010, 0.045)),
+        )

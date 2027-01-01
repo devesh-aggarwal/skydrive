@@ -12,6 +12,12 @@ from typing import Any
 import numpy as np
 
 from .kinematics import ALL_JOINTS, ARM_JOINTS, SO101Kinematics
+from .piano import (
+    PIANO_V2_TOOL_OFFSET_M,
+    PIANO_VERTICAL_PITCH_DEG,
+    PIANO_WRIST_ROLL_OFFSET_DEG,
+    PianoCalibration,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -117,14 +123,23 @@ class RobotController:
         self.last_action_ts: float = 0.0
 
         self._pending_torque: bool | None = None
+        self._pending_p_coeff: int | None = None
         self._shutting_down: bool = False
         self._parking: bool = False
         self._slew_rate_deg_s: float = float(self.cfg.max_deg_per_sec)
+        self._lin_speed_m_s: float = float(self.cfg.max_lin_m_per_sec)
         self._faulted: bool = False
         self._consec_errors: int = 0
         self._last_tick_ms: float = 0.0
         self._actual_hz: float = 0.0
         self._last_loop_ts: float = 0.0
+
+        # Piano mode state (v2 finger tool offset, key-square wrist_roll, 2-key calibration, crisp STRIKE)
+        self.piano_mode: bool = False
+        self.piano_cal: PianoCalibration = PianoCalibration()
+        self._piano_cancel = threading.Event()
+        self._piano_thread: threading.Thread | None = None
+        self._piano_playing: bool = False
 
     def connect(self) -> None:
         self._shutting_down = False
@@ -404,7 +419,7 @@ class RobotController:
             ramp = min(1.0, max(0.75, self._vel_ramp + dt / 0.04))
             eff_scale = ramp * lag_scale
 
-            lin_step = max(self.cfg.max_lin_m_per_sec * dt * eff_scale, 1e-5)
+            lin_step = max(self._lin_speed_m_s * dt * eff_scale, 1e-5)
             pitch_step = max(self.cfg.max_pitch_deg_per_sec * dt * eff_scale, 1e-3)
             roll_step = max(self.cfg.max_roll_deg_per_sec * dt * eff_scale, 1e-3)
 
@@ -452,6 +467,8 @@ class RobotController:
             epoch = self._cmd_epoch
             pending_torque = self._pending_torque
             self._pending_torque = None
+            pending_p = self._pending_p_coeff
+            self._pending_p_coeff = None
             torque = self.torque_enabled
             tgt = self.target_q.copy()
             tgt_ee = self.target_ee.copy()
@@ -498,6 +515,13 @@ class RobotController:
                 self._vel_ramp = 0.0
                 self.status_msg = "LIVE" if torque else "TORQUE OFF"
             return
+
+        if pending_p is not None and not self.cfg.mock and self._robot is not None:
+            try:
+                for motor in ("shoulder_lift", "elbow_flex", "wrist_flex"):
+                    self._robot.bus.write("P_Coefficient", motor, int(pending_p))
+            except Exception as exc:
+                logger.debug("Could not set P_Coefficient=%s: %s", pending_p, exc)
 
         max_step = np.array([slew_rate * dt] * 5 + [max(160.0, slew_rate * 2.5) * dt], dtype=np.float64)
 
@@ -902,13 +926,25 @@ class RobotController:
                             status = "LIMIT: wrist_roll"
 
                 if chosen is not None:
-                    lag_joint = None if self.cfg.mock else self._is_lagging_worse_unlocked(chosen.q_deg)
+                    if self.piano_mode and droll == 0.0:
+                        sq_roll = float(
+                            np.clip(
+                                chosen.q_deg[0] + PIANO_WRIST_ROLL_OFFSET_DEG,
+                                self.kin.lower_deg[4],
+                                self.kin.upper_deg[4],
+                            )
+                        )
+                        chosen_q = chosen.q_deg.copy()
+                        chosen_q[4] = sq_roll
+                    else:
+                        chosen_q = chosen.q_deg
+                    lag_joint = None if self.cfg.mock else self._is_lagging_worse_unlocked(chosen_q)
                     if lag_joint is not None:
                         self.status_msg = f"LAGGING: {lag_joint}"
                     else:
                         self._interp_space = "cartesian"
-                        self.target_q[:5] = chosen.q_deg
-                        self.target_ee = self.kin.ee_state(chosen.q_deg)
+                        self.target_q[:5] = chosen_q
+                        self.target_ee = self.kin.ee_state(chosen_q)
                         self._cmd_epoch += 1
                         self.status_msg = status
                 else:
@@ -945,7 +981,11 @@ class RobotController:
         self._wake_event.set()
 
     def stop_motion(self) -> None:
+        self._piano_cancel.set()
         with self._lock:
+            self._slew_rate_deg_s = float(self.cfg.max_deg_per_sec)
+            self._lin_speed_m_s = float(self.cfg.max_lin_m_per_sec)
+            self._pending_p_coeff = 16
             hold_q = np.clip(self.cmd_q, self.present_q - MAX_LEAD_DEG * 0.5, self.present_q + MAX_LEAD_DEG * 0.5)
             ee = self.kin.ee_state(hold_q[:5])
             self.target_q = hold_q.copy()
@@ -1011,6 +1051,241 @@ class RobotController:
             self.status_msg = f"FLOOR {int(round(self.z_min_m * 1000))}mm"
             return self.z_min_m
 
+    def set_piano_mode(self, enabled: bool) -> bool:
+        """Toggle Piano Mode (v2 finger tool offset + key-square wrist_roll tracking)."""
+        with self._lock:
+            self.piano_mode = bool(enabled)
+            offset = PIANO_V2_TOOL_OFFSET_M if self.piano_mode else (0.0, 0.0, 0.0)
+            self.kin.set_tool_offset(offset)
+            self.cmd_ee = self.kin.ee_state(self.cmd_q[:5])
+            self.target_ee = self.kin.ee_state(self.target_q[:5])
+            self.status_msg = "PIANO MODE" if self.piano_mode else "LIVE"
+            return self.piano_mode
+
+    def set_piano_calibration_point(self, key: str) -> dict[str, Any]:
+        """Record the current finger-tip 3D hover pose as C4 or C5 calibration reference."""
+        with self._lock:
+            if not self.piano_mode:
+                self.piano_mode = True
+                self.kin.set_tool_offset(PIANO_V2_TOOL_OFFSET_M)
+                self.cmd_ee = self.kin.ee_state(self.cmd_q[:5])
+                self.target_ee = self.kin.ee_state(self.target_q[:5])
+            ee = self.kin.ee_state(self.present_q[:5])
+            xyz = np.array([ee["x"], ee["y"], ee["z"]], dtype=np.float64)
+            k = key.strip().upper()
+            if k == "C4":
+                self.piano_cal.c4_xyz = xyz
+                self.status_msg = "SET C4"
+            elif k == "C5":
+                self.piano_cal.c5_xyz = xyz
+                self.status_msg = "SET C5"
+            elif k == "CLEAR":
+                self.piano_cal.c4_xyz = None
+                self.piano_cal.c5_xyz = None
+                self.status_msg = "CAL CLEARED"
+            return self.piano_cal.to_dict()
+
+    def set_strike_depth_mm(self, depth_mm: float) -> float:
+        with self._lock:
+            self.piano_cal.strike_depth_m = float(np.clip(depth_mm / 1000.0, 0.010, 0.045))
+            return round(self.piano_cal.strike_depth_m * 1000.0, 1)
+
+    def _solve_piano_pose(self, target_xyz: np.ndarray, ref_q5: np.ndarray, pitch_deg: float) -> np.ndarray | None:
+        """Solve vertical finger-tip IK with automatic key-square wrist_roll and zero horizontal glide."""
+        res = self.kin.solve_ik_detailed(
+            ref_q5,
+            target_xyz,
+            target_pitch_deg=pitch_deg,
+            target_roll_deg=None,
+            accept_pos_m=0.003,
+            accept_pitch_deg=3.0,
+        )
+        if not (res.converged and res.q_deg[2] >= ELBOW_MIN_CARTESIAN_DEG):
+            res = self.kin.solve_ik_detailed(
+                ref_q5,
+                target_xyz,
+                target_pitch_deg=pitch_deg,
+                target_roll_deg=None,
+                pitch_weight=0.02,
+                accept_pos_m=0.003,
+                accept_pitch_deg=14.0,
+            )
+        if not (res.converged and res.q_deg[2] >= ELBOW_MIN_CARTESIAN_DEG):
+            return None
+        q5 = res.q_deg.copy()
+        q5[4] = float(
+            np.clip(
+                q5[0] + PIANO_WRIST_ROLL_OFFSET_DEG,
+                self.kin.lower_deg[4],
+                self.kin.upper_deg[4],
+            )
+        )
+        return q5
+
+    def _command_pose_unlocked(self, q5: np.ndarray, slew_deg_s: float, lin_m_s: float, p_coeff: int | None = None) -> None:
+        self._slew_rate_deg_s = float(slew_deg_s)
+        self._lin_speed_m_s = float(lin_m_s)
+        if p_coeff is not None:
+            self._pending_p_coeff = int(p_coeff)
+        self._interp_space = "cartesian"
+        self.target_q[:5] = q5.copy()
+        self.target_ee = self.kin.ee_state(q5)
+        self._cmd_epoch += 1
+
+    def _wait_piano_pose(self, goal_q5: np.ndarray, tol_deg: float = 2.8, timeout_s: float = 0.65) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and not self._piano_cancel.is_set() and not self._stop_event.is_set():
+            with self._lock:
+                if not self.connected or not self.torque_enabled or self._faulted:
+                    return False
+                err = float(np.max(np.abs(self.present_q[:5] - goal_q5)))
+                cmd_err = float(np.max(np.abs(self.cmd_q[:5] - goal_q5)))
+            if err <= tol_deg and cmd_err <= 1.2:
+                return True
+            time.sleep(0.012)
+        return not self._piano_cancel.is_set()
+
+    def _execute_strike_sync(self, depth_m: float, hold_s: float = 0.12) -> bool:
+        """Crisp, high-velocity, strictly vertical keystrike and rebound at the current finger XY."""
+        with self._lock:
+            if not self.connected or not self.torque_enabled or self._faulted or self._shutting_down:
+                return False
+            ref_q5 = self.cmd_q[:5].copy()
+            hover_ee = self.kin.ee_state(ref_q5)
+            hover_xyz = np.array([hover_ee["x"], hover_ee["y"], hover_ee["z"]], dtype=np.float64)
+            pitch = float(np.clip(hover_ee["pitch_deg"], -90.0, -76.0))
+
+        down_xyz = hover_xyz.copy()
+        down_xyz[2] -= float(np.clip(depth_m, 0.008, 0.045))
+
+        q_sol = self._solve_piano_pose(hover_xyz, ref_q5, pitch)
+        q_hover = ref_q5 if q_sol is None else q_sol
+        q_down = self._solve_piano_pose(down_xyz, q_hover, pitch)
+        if q_down is None:
+            with self._lock:
+                self.status_msg = "STRIKE LIMIT"
+            return False
+
+        try:
+            # 1) Fast, stiff downward strike for crisp Steinway hammer velocity & zero glide
+            with self._lock:
+                self.status_msg = "STRIKING"
+                self.last_action = "STRIKE"
+                self.last_action_ts = time.time()
+                self._command_pose_unlocked(q_down, slew_deg_s=260.0, lin_m_s=0.55, p_coeff=28)
+            self._wake_event.set()
+            self._wait_piano_pose(q_down, tol_deg=3.5, timeout_s=0.30)
+            if self._piano_cancel.is_set():
+                return False
+
+            # 2) Brief hold so the Steinway damper stays lifted for a full resonant tone
+            if hold_s > 0:
+                self._piano_cancel.wait(timeout=hold_s)
+            if self._piano_cancel.is_set():
+                return False
+
+            # 3) Clean rebound back to hover
+            with self._lock:
+                self._command_pose_unlocked(q_hover, slew_deg_s=220.0, lin_m_s=0.45, p_coeff=16)
+            self._wake_event.set()
+            self._wait_piano_pose(q_hover, tol_deg=3.0, timeout_s=0.35)
+            with self._lock:
+                if self.status_msg == "STRIKING":
+                    self.status_msg = "OK"
+            return not self._piano_cancel.is_set()
+        finally:
+            with self._lock:
+                self._slew_rate_deg_s = float(self.cfg.max_deg_per_sec)
+                self._lin_speed_m_s = float(self.cfg.max_lin_m_per_sec)
+                self._pending_p_coeff = 16
+            self._wake_event.set()
+
+    def _launch_piano_task(self, target_fn) -> bool:
+        with self._lock:
+            if not self.connected or not self.torque_enabled or self._faulted or self._shutting_down:
+                self.status_msg = "TORQUE OFF" if not self.torque_enabled else "OFFLINE"
+                return False
+            if self._piano_playing:
+                return False
+            self._piano_playing = True
+        self._piano_cancel.clear()
+
+        def _runner() -> None:
+            try:
+                target_fn()
+            except Exception as exc:
+                logger.exception("Piano task failed: %s", exc)
+                with self._lock:
+                    self.status_msg = f"ERR: {exc}"
+            finally:
+                with self._lock:
+                    self._piano_playing = False
+                    self._slew_rate_deg_s = float(self.cfg.max_deg_per_sec)
+                    self._lin_speed_m_s = float(self.cfg.max_lin_m_per_sec)
+                    self._pending_p_coeff = 16
+                self._wake_event.set()
+
+        self._piano_thread = threading.Thread(target=_runner, name="skydrive-piano", daemon=True)
+        self._piano_thread.start()
+        return True
+
+    def strike_key(self, depth_mm: float | None = None, hold_ms: float = 120.0) -> bool:
+        """Async crisp vertical strike-and-rebound at the current finger position."""
+        depth_m = self.piano_cal.strike_depth_m if depth_mm is None else float(depth_mm) / 1000.0
+        return self._launch_piano_task(lambda: self._execute_strike_sync(depth_m, hold_s=max(0.03, hold_ms / 1000.0)))
+
+    def play_notes(self, notes: list[str], bpm: float = 95.0, depth_mm: float | None = None) -> bool:
+        """Async move-and-strike sequence for calibrated piano notes (e.g. ['C4', 'E4', 'G4'])."""
+        if not notes:
+            return False
+        if not self.piano_cal.is_calibrated:
+            with self._lock:
+                self.status_msg = "CALIBRATE C4 & C5"
+            return False
+        depth_m = self.piano_cal.strike_depth_m if depth_mm is None else float(depth_mm) / 1000.0
+        beat_s = 60.0 / float(np.clip(bpm, 30.0, 220.0))
+
+        def _seq() -> None:
+            if not self.piano_mode:
+                self.set_piano_mode(True)
+            for raw in notes:
+                if self._piano_cancel.is_set():
+                    return
+                note = str(raw).strip().upper()
+                if note in ("R", "REST", "-"):
+                    self._piano_cancel.wait(timeout=beat_s)
+                    continue
+                hover_xyz = self.piano_cal.note_hover_xyz(note)
+                if hover_xyz is None:
+                    continue
+                with self._lock:
+                    ref_q5 = self.cmd_q[:5].copy()
+                q_hover = self._solve_piano_pose(hover_xyz, ref_q5, PIANO_VERTICAL_PITCH_DEG)
+                if q_hover is None:
+                    with self._lock:
+                        self.status_msg = f"REACH LIMIT: {note}"
+                    return
+                t_start = time.monotonic()
+                with self._lock:
+                    self.status_msg = f"PLAY {note}"
+                    self.last_action = f"NOTE {note}"
+                    self.last_action_ts = time.time()
+                    self._command_pose_unlocked(q_hover, slew_deg_s=170.0, lin_m_s=0.35, p_coeff=16)
+                self._wake_event.set()
+                self._wait_piano_pose(q_hover, tol_deg=2.5, timeout_s=0.9)
+                if self._piano_cancel.is_set():
+                    return
+                hold_s = max(0.08, min(0.22, beat_s * 0.35))
+                self._execute_strike_sync(depth_m, hold_s=hold_s)
+                rem = beat_s - (time.monotonic() - t_start)
+                if rem > 0.02 and not self._piano_cancel.is_set():
+                    self._piano_cancel.wait(timeout=rem)
+            with self._lock:
+                if not self._piano_cancel.is_set():
+                    self.status_msg = "OK"
+
+        return self._launch_piano_task(_seq)
+
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             cur_ee = self.kin.ee_state(self.present_q[:5])
@@ -1052,6 +1327,9 @@ class RobotController:
                 "control_hz": round(self._actual_hz, 1),
                 "tick_ms": round(self._last_tick_ms, 1),
                 "last_action": self.last_action,
+                "piano_mode": self.piano_mode,
+                "piano_playing": self._piano_playing,
+                "piano_cal": self.piano_cal.to_dict(),
                 "ee": {
                     "x_mm": round(cur_ee["x"] * 1000.0, 1),
                     "y_mm": round(cur_ee["y"] * 1000.0, 1),

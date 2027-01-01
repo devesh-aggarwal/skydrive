@@ -143,6 +143,23 @@ def create_app(
         state["run_id"] = run_id
         return JSONResponse(state, headers=NO_CACHE_HEADERS)
 
+    async def api_play(request) -> JSONResponse:
+        """HTTP endpoint for Skydive / scripts to play a single note or melody."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON"}, status_code=400)
+        notes = body.get("notes")
+        if isinstance(notes, str):
+            notes = [n for n in notes.replace(",", " ").split() if n]
+        if not isinstance(notes, list) or not notes:
+            return JSONResponse({"ok": False, "error": "Provide 'notes' list or string"}, status_code=400)
+        bpm = _finite_float(body.get("bpm", 95.0), 95.0)
+        raw_depth = body.get("depth_mm")
+        depth_mm = None if raw_depth is None else _finite_float(raw_depth, 24.0)
+        ok = robot.play_notes([str(n) for n in notes[:64]], bpm=bpm, depth_mm=depth_mm)
+        return JSONResponse({"ok": ok, "status": robot.status_msg}, headers=NO_CACHE_HEADERS)
+
     async def api_closing(request) -> Response:
         # Sent via navigator.sendBeacon on pagehide so tab-close triggers promptly
         if request.query_params.get("run_id") == run_id and auto_close:
@@ -218,6 +235,27 @@ def create_app(
                 robot.set_torque(val)
         elif cmd == "set_step_level":
             robot.set_step_level(str(msg.get("level", "med")))
+        elif cmd == "set_piano_mode":
+            actual = robot.set_piano_mode(bool(msg.get("enabled", False)))
+            save_settings({"piano_mode": actual})
+        elif cmd == "piano_strike":
+            raw_d = msg.get("depth_mm")
+            depth_mm = None if raw_d is None else _finite_float(raw_d, 24.0)
+            hold_ms = _finite_float(msg.get("hold_ms", 120.0), 120.0)
+            robot.strike_key(depth_mm=depth_mm, hold_ms=hold_ms)
+        elif cmd == "piano_calibrate":
+            cal = robot.set_piano_calibration_point(str(msg.get("key", "")))
+            save_settings({"piano_cal": cal, "piano_mode": robot.piano_mode})
+        elif cmd == "piano_depth":
+            d = robot.set_strike_depth_mm(_finite_float(msg.get("depth_mm", 24.0), 24.0))
+            save_settings({"piano_cal": robot.piano_cal.to_dict()})
+        elif cmd == "piano_play":
+            notes = msg.get("notes")
+            if isinstance(notes, str):
+                notes = [n for n in notes.replace(",", " ").split() if n]
+            if isinstance(notes, list) and notes:
+                bpm = _finite_float(msg.get("bpm", 95.0), 95.0)
+                robot.play_notes([str(n) for n in notes[:64]], bpm=bpm)
         elif cmd == "swap_cam_labels":
             cams_swapped = not cams_swapped
             save_settings({"cams_swapped": cams_swapped})
@@ -353,6 +391,7 @@ def create_app(
     routes = [
         Route("/", index),
         Route("/api/state", api_state),
+        Route("/api/play", api_play, methods=["POST"]),
         Route("/api/closing", api_closing, methods=["POST"]),
         Route("/stream/{cam_name}", mjpeg_stream),
         WebSocketRoute("/ws", ws_endpoint),

@@ -99,9 +99,11 @@ class SO101Kinematics:
         self,
         urdf_path: str | Path = DEFAULT_URDF_PATH,
         tip_link: str = "gripper_frame_link",
+        tool_offset_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> None:
         self.urdf_path = Path(urdf_path)
         self.tip_link = tip_link
+        self.tool_offset_m = np.asarray(tool_offset_m, dtype=np.float64).reshape(3)
         self.chain = self._load_chain(self.urdf_path, tip_link)
         self.active_joints = [j for j in self.chain if j.joint_type == "revolute"]
         self.joint_names = [j.name for j in self.active_joints]
@@ -168,6 +170,10 @@ class SO101Kinematics:
             raise ValueError(f"Could not trace kinematic chain from base_link to {tip_link}")
         return chain
 
+    def set_tool_offset(self, offset_m: tuple[float, float, float] | np.ndarray) -> None:
+        """Set a local tool-tip offset (m) expressed in gripper_frame_link coordinates."""
+        self.tool_offset_m = np.asarray(offset_m, dtype=np.float64).reshape(3)
+
     def _fk_and_pos_jacobian(self, q_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Single-pass FK position (3,) and analytical position Jacobian (3, 4) w.r.t. radians."""
         q_rad = np.deg2rad(np.asarray(q_deg, dtype=np.float64))
@@ -184,12 +190,15 @@ class SO101Kinematics:
                 R_q = _axis_angle_to_matrix(u_axis, float(q_rad[idx]))
                 T = T @ _make_transform(np.zeros(3), R_q)
                 idx += 1
-        p_ee = T[:3, 3].copy()
+        if np.any(self.tool_offset_m):
+            p_ee = (T[:3, 3] + T[:3, :3] @ self.tool_offset_m).copy()
+        else:
+            p_ee = T[:3, 3].copy()
         J_pos = np.cross(z_joints, p_ee - p_joints).T  # shape (3, 4)
         return p_ee, J_pos
 
     def forward_kinematics(self, q_deg: np.ndarray) -> np.ndarray:
-        """Compute 4x4 transform of gripper_frame_link in base_link frame."""
+        """Compute 4x4 transform of gripper_frame_link (shifted by tool_offset_m) in base_link frame."""
         q_rad = np.deg2rad(np.asarray(q_deg, dtype=np.float64))
         T = np.eye(4, dtype=np.float64)
         idx = 0
@@ -199,6 +208,9 @@ class SO101Kinematics:
                 R_q = _axis_angle_to_matrix(u_axis, float(q_rad[idx]))
                 T = T @ _make_transform(np.zeros(3), R_q)
                 idx += 1
+        if np.any(self.tool_offset_m):
+            T = T.copy()
+            T[:3, 3] = T[:3, 3] + T[:3, :3] @ self.tool_offset_m
         return T
 
     @staticmethod
