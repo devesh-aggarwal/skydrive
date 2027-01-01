@@ -148,6 +148,7 @@ class RobotController:
         self._piano_current_note: str = ""
         self._piano_notes_played: int = 0
         self._piano_last_error: str = ""
+        self._freeze_trim: bool = False
 
     def connect(self) -> None:
         self._shutting_down = False
@@ -322,6 +323,8 @@ class RobotController:
         with self._lock:
             self._piano_queue.clear()
             self._piano_current_note = ""
+            self._piano_last_error = ""
+            self._freeze_trim = False
             if self._shutting_down or self._faulted:
                 return
             if not self.connected or not self.torque_enabled:
@@ -648,17 +651,18 @@ class RobotController:
             # deadband when settled & low velocity so stiction never causes hunting/jitter.
             # In Piano Mode, use a tighter 0.35 deg deadband, faster gain, and a small
             # bounded shoulder_pan trim (±2.2 deg) to close STS3215 base stiction (<1.5mm XY).
-            deadband = 0.35 if self.piano_mode else TRIM_DEADBAND_DEG
+            deadband = 0.30 if self.piano_mode else TRIM_DEADBAND_DEG
             err_from_cmd = cmd_q - measured
             deadband_err = np.sign(err_from_cmd) * np.maximum(np.abs(err_from_cmd) - deadband, 0.0)
-            at_target = (np.abs(tgt - cmd_q) < 1.0) & (meas_vel < 12.0)
-            gain = 1.20 if self.piano_mode else 0.45
+            vel_thresh = 20.0 if self.piano_mode else 12.0
+            at_target = (np.abs(tgt - cmd_q) < 1.5) & (meas_vel < vel_thresh)
+            gain = 2.20 if self.piano_mode else 0.45
             max_trim = (
                 np.array([2.2, 6.0, 5.0, 3.0, 0.0, 0.0], dtype=np.float64)
                 if self.piano_mode
                 else MAX_TRIM_DEG
             )
-            trim_rate = np.where(at_target, gain * deadband_err * dt, 0.0)
+            trim_rate = np.zeros(6, dtype=np.float64) if self._freeze_trim else np.where(at_target, gain * deadband_err * dt, 0.0)
             prev_trim = trim_q
             trim_q = np.clip(trim_q + trim_rate, -max_trim, max_trim)
             if pressing_down:
@@ -1398,9 +1402,10 @@ class RobotController:
             return False
 
         try:
-            # 1) Controlled downward strike (reset pitch-plane trim so every note strikes at consistent depth)
+            # 1) Controlled downward strike (FREEZE gravity trim during contact so key resistance never
+            # corrupts trim_q, while preserving learned gravity feedforward for instant crisp rebound!)
             with self._lock:
-                self.trim_q[1:4] = 0.0
+                self._freeze_trim = True
                 if not self._command_pose_unlocked(q_down, slew_deg_s=250.0, lin_m_s=0.52, p_coeff=30):
                     return False
                 self.status_msg = "STRIKING"
@@ -1417,15 +1422,15 @@ class RobotController:
             if self._piano_cancel.is_set():
                 return False
 
-            # 3) Clean rebound ALL THE WAY back to anchored hover_z (verify Cartesian Z!)
+            # 3) Clean rebound ALL THE WAY back to anchored hover_z (unfreeze trim so hover stays rock-solid!)
             rebound_p = 28 if self.piano_mode else 16
             with self._lock:
+                self._freeze_trim = False
                 if not self._command_pose_unlocked(q_hover, slew_deg_s=260.0, lin_m_s=0.55, p_coeff=rebound_p):
                     return False
             self._wake_event.set()
-            rebounded = self._wait_piano_pose(q_hover, tol_deg=3.0, timeout_s=0.55, tol_z_m=0.0045)
+            rebounded = self._wait_piano_pose(q_hover, tol_deg=3.2, timeout_s=0.65, tol_z_m=0.0045)
             if not rebounded and not self._piano_cancel.is_set():
-                # One quick recovery check/boost in case gravity sagged slightly below hover
                 with self._lock:
                     cur_z = self.kin.ee_state(self.present_q[:5])["z"]
                 if cur_z >= anchor_z - 0.0055:
@@ -1441,6 +1446,7 @@ class RobotController:
             return bool(rebounded and not self._piano_cancel.is_set())
         finally:
             with self._lock:
+                self._freeze_trim = False
                 self._slew_rate_deg_s = float(self.cfg.max_deg_per_sec)
                 self._lin_speed_m_s = float(self.cfg.max_lin_m_per_sec)
                 self._pending_p_coeff = 28 if self.piano_mode else 16
@@ -1488,7 +1494,6 @@ class RobotController:
             self.target_q[:5] = cur_q5.copy()
             self.cmd_ee = cur_ee.copy()
             self.target_ee = cur_ee.copy()
-            self.trim_q[:5] = 0.0
             self._cmd_epoch += 1
 
         # Try safe_z_m + 3mm first; fall back to safe_z_m (handles C4 near wrist ceiling without lockup!)
