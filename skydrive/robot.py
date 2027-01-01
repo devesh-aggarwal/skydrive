@@ -6,6 +6,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,10 +25,10 @@ logger = logging.getLogger(__name__)
 # Safe neutral hovering pose above the workspace (deg for joints 0..4, 0..100 for gripper)
 HOME_Q = np.array([0.0, -30.0, 30.0, 60.0, 0.0, 50.0], dtype=np.float64)
 
-# Retracted-back, high-clearance park pose: elbow folded back against -98 deg stop and
-# wrist curled to -90 deg (v2 tip at x=+55mm, z=+379mm — all the way back over the base,
-# never touching the piano keys or fallboard/headboard).
-PARK_Q = np.array([0.0, -98.0, 90.0, -90.0, 0.0, 50.0], dtype=np.float64)
+# Retracted-back, zero-swing-forward park pose: arm folded all the way behind the base
+# (v2 tip at x=-192.5mm, z=+344.9mm). 2-stage retract through q_mid=[pan,-95,30,90,pan]
+# stays strictly <=185mm in X and >=9.6mm in Z (never touches piano keys or fallboard).
+PARK_Q = np.array([0.0, -98.0, -85.0, 90.0, 0.0, 50.0], dtype=np.float64)
 
 STEP_PRESETS: dict[str, dict[str, float]] = {
     "fine": {"xyz_m": 0.003, "pitch_deg": 2.0, "roll_deg": 3.5, "grip": 3.0},
@@ -142,6 +143,9 @@ class RobotController:
         self._piano_cancel = threading.Event()
         self._piano_thread: threading.Thread | None = None
         self._piano_playing: bool = False
+        self._piano_draining_queue: bool = False
+        self._piano_queue: deque[tuple[str, np.ndarray | None, float, float]] = deque(maxlen=128)
+        self._piano_current_note: str = ""
 
     def connect(self) -> None:
         self._shutting_down = False
@@ -263,29 +267,34 @@ class RobotController:
             logger.debug("Torque ramp-down skipped: %s", exc)
 
     def _safe_retract_park_sync(self) -> None:
-        """2-stage safe park: lift straight up clear of keys/obstacles first, then fold all the way back."""
+        """2-stage zero-swing-forward park: lift clear if low, pull back to q_mid, then fold behind base."""
         with self._lock:
             cur_q = self.present_q.copy()
             grip_tgt = float(self.target_q[5])
             cur_ee = self.kin.ee_state(cur_q[:5])
 
-        # Stage 1: If low, lift cleanly upward & curl wrist up BEFORE panning back
-        if cur_ee["z"] < 0.055:
-            lift_q = np.array(
-                [cur_q[0], min(cur_q[1], -65.0), min(cur_q[2], 35.0), min(cur_q[3], 20.0), cur_q[4], grip_tgt],
-                dtype=np.float64,
-            )
+        # Stage 1: If already behind base (x < 0 and elbow < -20), fold directly to PARK_Q.
+        # Otherwise lift & pull back through q_mid=[pan, -95, 30, 90, pan] (max X <= 185mm, min Z >= 9.6mm).
+        if not (cur_ee["x"] < 0.0 and cur_q[2] < -20.0):
+            if self.piano_mode:
+                plane_z = self.piano_cal.hover_plane_z(cur_ee["x"], cur_ee["y"])
+                safe_z = plane_z if plane_z is not None else 0.015
+                if cur_ee["z"] < safe_z - 0.003:
+                    self._ensure_safe_lift_sync(safe_z)
+                    with self._lock:
+                        cur_q = self.present_q.copy()
+            mid_q = np.array([cur_q[0], -95.0, 30.0, 90.0, cur_q[4], grip_tgt], dtype=np.float64)
             with self._lock:
                 self._interp_space = "joint"
                 self._slew_rate_deg_s = float(self.cfg.park_deg_per_sec)
-                self.target_q = lift_q
-                self.target_ee = self.kin.ee_state(lift_q[:5])
+                self.target_q = mid_q
+                self.target_ee = self.kin.ee_state(mid_q[:5])
                 self._cmd_epoch += 1
             self._wake_event.set()
-            if not self._wait_until_settled(lift_q, tol_deg=9.0, timeout_s=2.5):
+            if not self._wait_until_settled(mid_q, tol_deg=9.0, timeout_s=3.0):
                 return
 
-        # Stage 2: Fold all the way back to PARK_Q (tip retracted high over base, clear of keys & headboard)
+        # Stage 2: Fold all the way behind base to PARK_Q (x=-192.5mm, z=+344.9mm)
         park_goal = PARK_Q.copy()
         park_goal[5] = grip_tgt
         with self._lock:
@@ -302,6 +311,8 @@ class RobotController:
         """Command a 2-stage safe retracted-back park (lifts up first, then folds all the way back)."""
         self._piano_cancel.set()
         with self._lock:
+            self._piano_queue.clear()
+            self._piano_current_note = ""
             if self._shutting_down or self._faulted:
                 return
             if not self.connected or not self.torque_enabled:
@@ -1063,6 +1074,8 @@ class RobotController:
     def stop_motion(self) -> None:
         self._piano_cancel.set()
         with self._lock:
+            self._piano_queue.clear()
+            self._piano_current_note = ""
             if self._shutting_down:
                 return
             self._slew_rate_deg_s = float(self.cfg.max_deg_per_sec)
@@ -1106,6 +1119,8 @@ class RobotController:
     def set_torque(self, enabled: bool) -> None:
         self._piano_cancel.set()
         with self._lock:
+            self._piano_queue.clear()
+            self._piano_current_note = ""
             if not self.connected or self._shutting_down:
                 return
             self._pending_torque = bool(enabled)
@@ -1196,23 +1211,29 @@ class RobotController:
 
     def _solve_piano_pose(self, target_xyz: np.ndarray, ref_q5: np.ndarray, pitch_deg: float) -> np.ndarray | None:
         """Solve vertical finger-tip IK with automatic key-square wrist_roll and zero horizontal glide."""
+        # If ref_q5 is parked/folded-back (elbow < -20 or wrist < 0), seed from standard upright piano pose
+        seed_q5 = (
+            np.array([0.0, -35.0, 35.0, 85.0, 0.0], dtype=np.float64)
+            if (ref_q5[2] < -20.0 or ref_q5[3] < 0.0)
+            else ref_q5
+        )
         res = self.kin.solve_ik_detailed(
-            ref_q5,
+            seed_q5,
             target_xyz,
             target_pitch_deg=pitch_deg,
             target_roll_deg=None,
             accept_pos_m=0.003,
-            accept_pitch_deg=3.0,
+            accept_pitch_deg=3.5,
         )
         if not (res.converged and res.q_deg[2] >= ELBOW_MIN_CARTESIAN_DEG):
             res = self.kin.solve_ik_detailed(
-                ref_q5,
+                seed_q5,
                 target_xyz,
                 target_pitch_deg=pitch_deg,
                 target_roll_deg=None,
-                pitch_weight=0.02,
+                pitch_weight=0.04,
                 accept_pos_m=0.003,
-                accept_pitch_deg=14.0,
+                accept_pitch_deg=7.5,
             )
         if not (res.converged and res.q_deg[2] >= ELBOW_MIN_CARTESIAN_DEG):
             return None
@@ -1225,6 +1246,53 @@ class RobotController:
             )
         )
         return q5
+
+    def _ensure_unfolded_sync(self, target_q5: np.ndarray) -> bool:
+        """If arm is parked/folded-back behind base, safely unfold through q_mid to target_q5 (max X <= 185mm)."""
+        with self._lock:
+            cur_q5 = self.present_q[:5].copy()
+            cur_ee = self.kin.ee_state(cur_q5)
+            tgt_ee = self.kin.ee_state(target_q5)
+            needs_unfold = (
+                cur_q5[2] < -20.0
+                or cur_ee["pitch_deg"] > -25.0
+                or cur_ee["x"] < 0.02
+                or cur_ee["z"] > tgt_ee["z"] + 0.14
+            )
+            if not needs_unfold:
+                return True
+            grip_tgt = float(self.target_q[5])
+
+        # Stage 1: Move in joint space to high tucked midpoint above target key's pan
+        mid_q = np.array([target_q5[0], -95.0, 30.0, 90.0, target_q5[4], grip_tgt], dtype=np.float64)
+        with self._lock:
+            if self._piano_cancel.is_set() or self._shutting_down or self._faulted or not self.torque_enabled:
+                return False
+            self._interp_space = "joint"
+            self._slew_rate_deg_s = float(self.cfg.park_deg_per_sec)
+            self._pending_p_coeff = 24
+            self.target_q = mid_q
+            self.target_ee = self.kin.ee_state(mid_q[:5])
+            self._cmd_epoch += 1
+            self.status_msg = "UNFOLDING"
+        self._wake_event.set()
+        if not self._wait_piano_pose(mid_q[:5], tol_deg=8.0, timeout_s=5.0):
+            return False
+
+        # Stage 2: Smooth joint-space descent from mid_q -> target_q5 (keeps min_Z >= hover, max_X <= 185mm)
+        hov_q = np.concatenate([target_q5, [grip_tgt]])
+        with self._lock:
+            if self._piano_cancel.is_set() or self._shutting_down or self._faulted or not self.torque_enabled:
+                return False
+            self._interp_space = "joint"
+            self._slew_rate_deg_s = float(self.cfg.park_deg_per_sec)
+            self._pending_p_coeff = 24
+            self.target_q = hov_q
+            self.target_ee = self.kin.ee_state(target_q5)
+            self._locked_z_m = float(self.target_ee["z"])
+            self._cmd_epoch += 1
+        self._wake_event.set()
+        return self._wait_piano_pose(target_q5, tol_deg=3.0, timeout_s=4.0, tol_z_m=0.005, tol_xy_m=0.005)
 
     def _command_pose_unlocked(self, q5: np.ndarray, slew_deg_s: float, lin_m_s: float, p_coeff: int | None = None) -> bool:
         if self._piano_cancel.is_set() or self._shutting_down or self._faulted or not self.torque_enabled:
@@ -1491,7 +1559,7 @@ class RobotController:
         return self._launch_piano_task(lambda: self._execute_strike_sync(depth_m, hold_s=hold_s))
 
     def play_notes(self, notes: list[str], bpm: float = 95.0, depth_mm: float | None = None) -> bool:
-        """Async move-and-strike sequence for calibrated piano notes (validates upfront & verifies arrival)."""
+        """Queue-capable async move-and-strike for calibrated piano notes (safe auto-unfold + arrival verify)."""
         if not notes:
             return False
         if not self.piano_cal.is_calibrated:
@@ -1499,12 +1567,16 @@ class RobotController:
                 self.status_msg = "CALIBRATE C4 & C5"
             return False
 
+        beat_s = 60.0 / float(np.clip(bpm, 30.0, 200.0))
+
         # Validate entire note list upfront before moving a single millimeter
-        parsed_seq: list[tuple[str, np.ndarray | None, float]] = []
+        parsed_seq: list[tuple[str, np.ndarray | None, float, float]] = []
         for raw in notes:
             note = str(raw).strip().upper()
+            if not note:
+                continue
             if note in ("R", "REST", "-"):
-                parsed_seq.append((note, None, 0.0))
+                parsed_seq.append((note, None, 0.0, beat_s))
                 continue
             hover_xyz = self.piano_cal.note_hover_xyz(note)
             if hover_xyz is None:
@@ -1513,60 +1585,100 @@ class RobotController:
                 return False
             key_type = "black" if self.piano_cal.note_is_black(note) else "white"
             note_depth_m = self.piano_cal.strike_depth_for(key_type) if depth_mm is None else float(depth_mm) / 1000.0
-            parsed_seq.append((note, hover_xyz, note_depth_m))
+            parsed_seq.append((note, hover_xyz, note_depth_m, beat_s))
 
-        beat_s = 60.0 / float(np.clip(bpm, 30.0, 200.0))
+        if not parsed_seq:
+            return False
+
+        with self._lock:
+            if not self.connected or not self.torque_enabled or self._faulted or self._shutting_down:
+                self.status_msg = "TORQUE OFF" if not self.torque_enabled else "OFFLINE"
+                return False
+            if self._piano_playing and not self._piano_draining_queue:
+                # Standalone strike_key is running; don't orphan notes in queue
+                return False
+            for item in parsed_seq:
+                self._piano_queue.append(item)
+            if self._piano_draining_queue:
+                return True
+            self._piano_draining_queue = True
 
         def _seq() -> None:
             if not self.piano_mode:
                 self.set_piano_mode(True)
             base_p = 24
-            for note, hover_xyz, note_depth_m in parsed_seq:
-                if self._piano_cancel.is_set():
-                    return
-                if hover_xyz is None:
-                    self._piano_cancel.wait(timeout=beat_s)
-                    continue
-                if not self._ensure_safe_lift_sync(float(hover_xyz[2])):
-                    return
-                with self._lock:
-                    ref_q5 = self.target_q[:5].copy()
-                    cur_ee = self.kin.ee_state(self.present_q[:5])
-                q_hover = self._solve_piano_pose(hover_xyz, ref_q5, PIANO_VERTICAL_PITCH_DEG)
-                if q_hover is None:
+            try:
+                while not self._piano_cancel.is_set():
                     with self._lock:
-                        self.status_msg = f"REACH LIMIT: {note}"
-                    return
-                dist_m = float(np.linalg.norm(hover_xyz - np.array([cur_ee["x"], cur_ee["y"], cur_ee["z"]])))
-                travel_timeout = max(0.8, dist_m / 0.14 + 0.5)
-                t_start = time.monotonic()
-                with self._lock:
-                    if not self._command_pose_unlocked(q_hover, slew_deg_s=140.0, lin_m_s=0.26, p_coeff=base_p):
-                        return
-                    self._locked_z_m = float(hover_xyz[2])
-                    self.status_msg = f"PLAY {note}"
-                    self.last_action = f"NOTE {note}"
-                    self.last_action_ts = time.time()
-                self._wake_event.set()
-                arrived = self._wait_piano_pose(
-                    q_hover, tol_deg=2.8, timeout_s=travel_timeout, tol_z_m=0.004, tol_xy_m=0.004
-                )
-                if not arrived or self._piano_cancel.is_set():
-                    if not self._piano_cancel.is_set():
+                        if not self._piano_queue:
+                            self._piano_current_note = ""
+                            if not self._piano_cancel.is_set():
+                                self.status_msg = "OK"
+                            return
+                        note, hover_xyz, note_depth_m, note_beat_s = self._piano_queue.popleft()
+                        self._piano_current_note = note
+                    if hover_xyz is None:
+                        self._piano_cancel.wait(timeout=note_beat_s)
+                        continue
+                    with self._lock:
+                        ref_q5 = self.target_q[:5].copy()
+                    q_hover = self._solve_piano_pose(hover_xyz, ref_q5, PIANO_VERTICAL_PITCH_DEG)
+                    if q_hover is None:
                         with self._lock:
-                            self.status_msg = f"HOVER TIMEOUT: {note}"
-                    return
-                hold_s = max(0.08, min(0.22, beat_s * 0.35))
-                if not self._execute_strike_sync(note_depth_m, hold_s=hold_s, hover_z_override=float(hover_xyz[2])):
-                    return
-                rem = beat_s - (time.monotonic() - t_start)
-                if rem > 0.02 and not self._piano_cancel.is_set():
-                    self._piano_cancel.wait(timeout=rem)
-            with self._lock:
-                if not self._piano_cancel.is_set():
-                    self.status_msg = "OK"
+                            self.status_msg = f"REACH LIMIT: {note}"
+                            self._piano_queue.clear()
+                        return
+                    # Automatically unfold safely if parked or folded behind base
+                    if not self._ensure_unfolded_sync(q_hover):
+                        with self._lock:
+                            self._piano_queue.clear()
+                        return
+                    if not self._ensure_safe_lift_sync(float(hover_xyz[2])):
+                        with self._lock:
+                            self._piano_queue.clear()
+                        return
+                    with self._lock:
+                        cur_ee = self.kin.ee_state(self.present_q[:5])
+                    dist_m = float(np.linalg.norm(hover_xyz - np.array([cur_ee["x"], cur_ee["y"], cur_ee["z"]])))
+                    travel_timeout = max(0.8, dist_m / 0.14 + 0.5)
+                    t_start = time.monotonic()
+                    with self._lock:
+                        if not self._command_pose_unlocked(q_hover, slew_deg_s=140.0, lin_m_s=0.26, p_coeff=base_p):
+                            return
+                        self._locked_z_m = float(hover_xyz[2])
+                        qlen = len(self._piano_queue)
+                        self.status_msg = f"PLAY {note}" if qlen == 0 else f"PLAY {note} (+{qlen})"
+                        self.last_action = f"NOTE {note}"
+                        self.last_action_ts = time.time()
+                    self._wake_event.set()
+                    arrived = self._wait_piano_pose(
+                        q_hover, tol_deg=2.8, timeout_s=travel_timeout, tol_z_m=0.004, tol_xy_m=0.004
+                    )
+                    if not arrived or self._piano_cancel.is_set():
+                        if not self._piano_cancel.is_set():
+                            with self._lock:
+                                self.status_msg = f"HOVER TIMEOUT: {note}"
+                                self._piano_queue.clear()
+                        return
+                    hold_s = max(0.08, min(0.22, note_beat_s * 0.35))
+                    if not self._execute_strike_sync(note_depth_m, hold_s=hold_s, hover_z_override=float(hover_xyz[2])):
+                        with self._lock:
+                            self._piano_queue.clear()
+                        return
+                    rem = note_beat_s - (time.monotonic() - t_start)
+                    if rem > 0.02 and not self._piano_cancel.is_set():
+                        self._piano_cancel.wait(timeout=rem)
+            finally:
+                with self._lock:
+                    self._piano_current_note = ""
+                    self._piano_draining_queue = False
 
-        return self._launch_piano_task(_seq)
+        ok = self._launch_piano_task(_seq)
+        if not ok:
+            with self._lock:
+                self._piano_draining_queue = False
+                self._piano_queue.clear()
+        return ok
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
@@ -1611,6 +1723,8 @@ class RobotController:
                 "last_action": self.last_action,
                 "piano_mode": self.piano_mode,
                 "piano_playing": self._piano_playing,
+                "piano_queue_len": len(self._piano_queue),
+                "piano_current_note": self._piano_current_note,
                 "piano_cal": self.piano_cal.to_dict(),
                 "ee": {
                     "x_mm": round(cur_ee["x"] * 1000.0, 1),

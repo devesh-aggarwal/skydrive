@@ -357,12 +357,22 @@
       const calBadge = document.getElementById("piano-cal-badge");
       const calibrated = Boolean(s.piano_cal.calibrated);
       if (calBadge) {
-        calBadge.textContent = calibrated ? "C4–C5 READY" : "SET C4 & C5";
-        calBadge.className = "badge " + (calibrated ? "badge-settled" : "badge-idle");
+        if (s.piano_playing && s.piano_current_note) {
+          const qlen = Number(s.piano_queue_len || 0);
+          calBadge.textContent = qlen > 0 ? `PLAY ${s.piano_current_note} (+${qlen})` : `PLAY ${s.piano_current_note}`;
+          calBadge.className = "badge badge-moving";
+        } else {
+          calBadge.textContent = calibrated ? "C4–C5 READY" : "SET C4 & C5";
+          calBadge.className = "badge " + (calibrated ? "badge-settled" : "badge-idle");
+        }
       }
       document.querySelectorAll(".pkey").forEach((k) => {
-        k.disabled = !calibrated || Boolean(s.piano_playing);
+        // Keep keys enabled while playing so fast agents (Skydive) can queue notes seamlessly!
+        k.disabled = !calibrated;
+        k.classList.toggle("active", Boolean(s.piano_playing && s.piano_current_note === k.dataset.note));
       });
+      const mBtn = document.getElementById("btn-melody-play");
+      if (mBtn) mBtn.disabled = !calibrated;
     }
 
     recordingState = s.recording || { enabled: false, active: false };
@@ -384,6 +394,9 @@
       return;
     }
     if (ev.repeat) return;
+    // Allow typing inside melody input without triggering robot hotkeys
+    const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
     const k = ev.key.toLowerCase();
     if (k === "x") { triggerStop(); return; }
     // Suppress all other motion shortcuts while a modal (Quit / Guide) is open
@@ -528,8 +541,24 @@
     btn.addEventListener("click", () => {
       const note = btn.dataset.note;
       if (note) send({ cmd: "piano_play", notes: [note] });
+      btn.blur();
     });
   });
+  const melodyForm = document.getElementById("piano-melody-form");
+  if (melodyForm) {
+    melodyForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const inp = document.getElementById("piano-melody-input");
+      const raw = (inp ? inp.value : "").trim();
+      if (!raw) return;
+      const notes = raw.split(/[\s,]+/).filter(Boolean);
+      if (notes.length) {
+        send({ cmd: "piano_play", notes });
+        showToast(`QUEUED ${notes.length} NOTE${notes.length > 1 ? "S" : ""}`, "info", 1000);
+      }
+      if (inp) inp.blur();
+    });
+  }
   document.getElementById("btn-guide").addEventListener("click", () => {
     const modal = document.getElementById("guide-modal");
     setGuideVisible(modal.classList.contains("hidden"));

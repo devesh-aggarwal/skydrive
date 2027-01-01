@@ -513,6 +513,29 @@ kbd {
   gap: 3px;
 }
 
+.melody-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.melody-input {
+  width: 170px;
+  padding: 5px 8px;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.pkey.active {
+  outline: 2px solid var(--accent);
+  background: #38bdf8;
+  color: #020617;
+}
+
 .pkey {
   font-family: var(--sans);
   font-weight: 800;

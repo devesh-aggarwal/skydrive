@@ -350,6 +350,73 @@ def test_no_stick_slip_jitter_and_macbook_cam_filter() -> None:
     assert st["moving"] is False, f"Stationary arm with stiction/micro-jitter stuck in MOVING: {st}"
 
 
+def test_zero_swing_park_auto_unfold_and_note_queue() -> None:
+    """Verify zero-swing-forward PARK (<=192mm X, <-150mm final X, preserves grip), auto-unfold, and note queue."""
+    import threading
+    import time
+
+    c4 = np.array([0.13276, -0.06564, 0.01065])
+    c5 = np.array([0.11249, -0.21998, 0.00960])
+
+    def _run_bg(ctrl: RobotController, bus: FakeServoBus, fn, max_s: float = 6.0):
+        stop = threading.Event()
+        xs, zs = [], []
+
+        def _loop():
+            dt = 1.0 / 80.0
+            while not stop.is_set():
+                ctrl._tick(dt)
+                bus.step_physics(dt)
+                e = ctrl.kin.ee_state(ctrl.present_q[:5])
+                xs.append(e["x"] * 1000.0)
+                zs.append(e["z"] * 1000.0)
+                time.sleep(0.001)
+
+        t = threading.Thread(target=_loop, daemon=True)
+        t.start()
+        try:
+            fn()
+            deadline = time.monotonic() + max_s
+            while time.monotonic() < deadline and (ctrl._piano_playing or ctrl.get_state()["moving"]):
+                time.sleep(0.01)
+            time.sleep(0.04)
+        finally:
+            stop.set()
+            t.join(timeout=1.0)
+        return min(xs), max(xs), min(zs), max(zs)
+
+    # 1. Zero-swing-forward PARK from C4 hover preserves gripper squeeze
+    c, bus = _make_hw_controller(np.array([34.8, -49.8, 40.1, 94.7, 37.6, 20.9]))
+    c.set_piano_mode(True)
+    c.piano_cal.c4_xyz = c4.copy()
+    c.piano_cal.c5_xyz = c5.copy()
+    _, max_x, min_z, _ = _run_bg(c, bus, lambda: c._safe_retract_park_sync())
+    ef = c.kin.ee_state(c.present_q[:5])
+    assert max_x <= 192.0, f"PARK swung too far forward: {max_x:.1f}mm"
+    assert min_z >= 3.0, f"PARK dipped too low: {min_z:.1f}mm"
+    assert ef["x"] * 1000.0 < -150.0, f"PARK did not retract behind base: {ef['x'] * 1000.0:.1f}mm"
+    assert abs(c.target_q[5] - 20.9) < 0.5, f"PARK dropped gripper squeeze: {c.target_q[5]}"
+
+    # 2. Auto-unfold from folded-back behind base + rapid Skydive note queueing (E4 -> D4 -> C4)
+    c2, bus2 = _make_hw_controller(np.array([17.2, -103.3, -95.2, 93.2, 0.1, 20.9]))
+    c2.set_piano_mode(True)
+    c2.piano_cal.c4_xyz = c4.copy()
+    c2.piano_cal.c5_xyz = c5.copy()
+
+    def _queue_rapid():
+        assert c2.play_notes(["E4"], bpm=130)
+        assert c2.play_notes(["D4"], bpm=130)
+        assert c2.play_notes(["C4"], bpm=130)
+        assert c2.get_state()["piano_queue_len"] >= 1
+
+    _, max_x2, _, _ = _run_bg(c2, bus2, _queue_rapid, max_s=10.0)
+    ef2 = c2.kin.ee_state(c2.present_q[:5])
+    assert max_x2 <= 192.0, f"Auto-unfold swung too far forward: {max_x2:.1f}mm"
+    assert abs(ef2["x"] * 1000.0 - c4[0] * 1000.0) < 6.0, f"Did not finish on C4 X: {ef2}"
+    assert abs(ef2["y"] * 1000.0 - c4[1] * 1000.0) < 6.0, f"Did not finish on C4 Y: {ef2}"
+    assert c2.get_state()["status"] == "OK", f"Unexpected status: {c2.get_state()['status']}"
+
+
 if __name__ == "__main__":
     test_pen_descent_reaches_below_zero_and_triggers_contact()
     print("test_pen_descent_reaches_below_zero_and_triggers_contact: PASS")
@@ -375,3 +442,5 @@ if __name__ == "__main__":
     print("test_backlog_cap_release_hold_and_lag_vs_slew: PASS")
     test_edge_slide_at_physical_reach_boundary()
     print("test_edge_slide_at_physical_reach_boundary: PASS")
+    test_zero_swing_park_auto_unfold_and_note_queue()
+    print("test_zero_swing_park_auto_unfold_and_note_queue: PASS")
