@@ -28,6 +28,10 @@ HOME_Q = np.array([0.0, -30.0, 30.0, 60.0, 0.0, 50.0], dtype=np.float64)
 # Gripper value is ignored on park (current gripper command is preserved).
 PARK_Q = np.array([0.0, -90.0, 90.0, 50.0, 0.0, 50.0], dtype=np.float64)
 
+# Piano-safe compact rest pose: curls wrist_flex to 85 deg so the v2 finger stays retracted
+# well clear of the Steinway fallboard instead of poking forward to x~250mm.
+PIANO_PARK_Q = np.array([0.0, -85.0, 85.0, 85.0, 0.0, 50.0], dtype=np.float64)
+
 STEP_PRESETS: dict[str, dict[str, float]] = {
     "fine": {"xyz_m": 0.003, "pitch_deg": 2.0, "roll_deg": 3.5, "grip": 3.0},
     "med": {"xyz_m": 0.009, "pitch_deg": 5.0, "roll_deg": 10.0, "grip": 8.0},
@@ -257,7 +261,7 @@ class RobotController:
             if not self.connected or not self.torque_enabled:
                 self.status_msg = "TORQUE OFF"
                 return
-            park_goal = PARK_Q.copy()
+            park_goal = (PIANO_PARK_Q if self.piano_mode else PARK_Q).copy()
             park_goal[5] = float(self.target_q[5])  # preserve commanded grip squeeze
             self._interp_space = "joint"
             self.target_q = park_goal
@@ -305,7 +309,7 @@ class RobotController:
                         self._cmd_epoch += 1
                     self._wait_until_settled(lift_q, tol_deg=8.0, timeout_s=2.0)
 
-                park_goal = PARK_Q.copy()
+                park_goal = (PIANO_PARK_Q if self.piano_mode else PARK_Q).copy()
                 park_goal[5] = grip_tgt
                 with self._lock:
                     self.target_q = park_goal
