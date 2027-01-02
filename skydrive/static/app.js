@@ -342,37 +342,26 @@
     pianoMode = Boolean(s.piano_mode);
     const pBtn = document.getElementById("btn-piano-mode");
     const pBar = document.getElementById("piano-bar");
+    const ctrlRow = document.getElementById("controls-ik");
     if (pBtn && pBar) {
       pBtn.textContent = pianoMode ? "PIANO: ON" : "PIANO: OFF";
       pBtn.classList.toggle("active", pianoMode);
       pBar.classList.toggle("hidden", !pianoMode);
     }
+    if (ctrlRow) {
+      ctrlRow.classList.toggle("piano-active", pianoMode);
+    }
     if (s.piano_cal) {
-      whiteDepthMm = Math.round(Number(s.piano_cal.white_depth_mm || 36));
-      blackDepthMm = Math.round(Number(s.piano_cal.black_depth_mm || 24));
-      const wdEl = document.getElementById("wdepth-val");
-      if (wdEl) wdEl.textContent = `${whiteDepthMm}`;
-      const bdEl = document.getElementById("bdepth-val");
-      if (bdEl) bdEl.textContent = `${blackDepthMm}`;
-      const calBadge = document.getElementById("piano-cal-badge");
       const calibrated = Boolean(s.piano_cal.calibrated);
-      if (calBadge) {
-        if (s.piano_playing && s.piano_current_note) {
-          const qlen = Number(s.piano_queue_len || 0);
-          calBadge.textContent = qlen > 0 ? `PLAY ${s.piano_current_note} (+${qlen})` : `PLAY ${s.piano_current_note}`;
-          calBadge.className = "badge badge-moving";
-        } else {
-          calBadge.textContent = calibrated ? "C4–C5 READY" : "SET C4 & C5";
-          calBadge.className = "badge " + (calibrated ? "badge-settled" : "badge-idle");
-        }
-      }
+      const c4Btn = document.getElementById("btn-set-c4");
+      const c5Btn = document.getElementById("btn-set-c5");
+      if (c4Btn) c4Btn.classList.toggle("active", Boolean(s.piano_cal.c4_xyz));
+      if (c5Btn) c5Btn.classList.toggle("active", Boolean(s.piano_cal.c5_xyz));
       document.querySelectorAll(".pkey").forEach((k) => {
         // Keep keys enabled while playing so fast agents (Skydive) can queue notes seamlessly!
         k.disabled = !calibrated;
         k.classList.toggle("active", Boolean(s.piano_playing && s.piano_current_note === k.dataset.note));
       });
-      const mBtn = document.getElementById("btn-melody-play");
-      if (mBtn) mBtn.disabled = !calibrated;
     }
 
     const tempBadge = document.getElementById("temp-badge");
@@ -545,18 +534,6 @@
     send({ cmd: "piano_calibrate", key: "C5" });
     showToast("SAVED C5 HOVER POSITION", "info", 1100);
   });
-  document.getElementById("btn-wdepth-minus").addEventListener("click", () => {
-    send({ cmd: "piano_depth", key_type: "white", depth_mm: Math.max(10, whiteDepthMm - 2) });
-  });
-  document.getElementById("btn-wdepth-plus").addEventListener("click", () => {
-    send({ cmd: "piano_depth", key_type: "white", depth_mm: Math.min(50, whiteDepthMm + 2) });
-  });
-  document.getElementById("btn-bdepth-minus").addEventListener("click", () => {
-    send({ cmd: "piano_depth", key_type: "black", depth_mm: Math.max(8, blackDepthMm - 2) });
-  });
-  document.getElementById("btn-bdepth-plus").addEventListener("click", () => {
-    send({ cmd: "piano_depth", key_type: "black", depth_mm: Math.min(40, blackDepthMm + 2) });
-  });
   document.querySelectorAll(".pkey").forEach((btn) => {
     btn.addEventListener("click", () => {
       const note = btn.dataset.note;
@@ -564,21 +541,6 @@
       btn.blur();
     });
   });
-  const melodyForm = document.getElementById("piano-melody-form");
-  if (melodyForm) {
-    melodyForm.addEventListener("submit", (ev) => {
-      ev.preventDefault();
-      const inp = document.getElementById("piano-melody-input");
-      const raw = (inp ? inp.value : "").trim();
-      if (!raw) return;
-      const notes = raw.split(/[\s,]+/).filter(Boolean);
-      if (notes.length) {
-        send({ cmd: "piano_play", notes });
-        showToast(`QUEUED ${notes.length} NOTE${notes.length > 1 ? "S" : ""}`, "info", 1000);
-      }
-      if (inp) inp.blur();
-    });
-  }
   document.getElementById("btn-guide").addEventListener("click", () => {
     const modal = document.getElementById("guide-modal");
     setGuideVisible(modal.classList.contains("hidden"));

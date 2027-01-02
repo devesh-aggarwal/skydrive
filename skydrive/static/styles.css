@@ -472,6 +472,11 @@ kbd {
   color: #ffffff;
 }
 
+/* Hide locked/automatic clusters (Roll, Gripper) when Piano Mode is active */
+.controls-row.piano-active .hide-in-piano {
+  display: none;
+}
+
 /* Piano Mode Bar & Interactive Keyboard */
 .piano-bar {
   display: flex;
@@ -494,40 +499,10 @@ kbd {
   border-width: 2px;
 }
 
-.depth-ctrl {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  background: #161f2e;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 2px 6px;
-  font-family: var(--mono);
-  font-size: 12px;
-  font-weight: 700;
-}
-
 .piano-keys {
   display: flex;
   align-items: flex-end;
   gap: 3px;
-}
-
-.melody-form {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.melody-input {
-  width: 170px;
-  padding: 5px 8px;
-  background: #0f172a;
-  color: #f8fafc;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  font-family: var(--mono);
-  font-size: 12px;
 }
 
 .pkey.active {
