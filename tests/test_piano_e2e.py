@@ -294,7 +294,32 @@ def test_never_drags_laterally_from_low_pose_and_safe_retract_park() -> None:
     print("test_never_drags_laterally_from_low_pose_and_safe_retract_park: PASS")
 
 
+def test_queued_rebound_requires_white_lane_clearance() -> None:
+    rc, _ = _make_sim_piano_rc()
+    goal = rc.present_q[:5].copy()
+    rc.piano_cal.c4_xyz = np.array([0.188, 0.0, 0.032])
+    rc.piano_cal.c5_xyz = np.array([0.188, -0.16, 0.032])
+    rc._piano_current_note = "C4"
+    rc.cmd_q[4] += 2.0  # Keep the ordinary command-settle condition false.
+
+    def ready(note: str) -> bool:
+        rc._piano_queue.clear()
+        rc._piano_queue.append((note, rc.piano_cal.note_hover_xyz(note), 0.032, 0.4))
+        return rc._wait_piano_pose(goal, timeout_s=0.025, queued_rebound=True)
+
+    assert ready("D4")
+    assert not ready("C#4")
+    assert not ready("C4")
+    rc.cmd_ee["z"] -= 0.006
+    assert not ready("D4")
+    rc.cmd_ee["z"] += 0.006
+    rc.piano_cal.c4_xyz[2] += 0.006
+    assert not ready("D4")
+    print("test_queued_rebound_requires_white_lane_clearance: PASS")
+
+
 if __name__ == "__main__":
+    test_queued_rebound_requires_white_lane_clearance()
     test_wasd_holds_constant_hover_z_under_gravity_droop()
     test_white_vs_black_strikes_no_z_ratcheting()
     test_never_drags_laterally_from_low_pose_and_safe_retract_park()

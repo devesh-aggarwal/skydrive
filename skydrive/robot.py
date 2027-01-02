@@ -1476,6 +1476,7 @@ class RobotController:
         timeout_s: float = 0.65,
         tol_z_m: float | None = None,
         tol_xy_m: float | None = None,
+        queued_rebound: bool = False,
     ) -> bool:
         goal_ee = self.kin.ee_state(goal_q5)
         deadline = time.monotonic() + timeout_s
@@ -1491,6 +1492,19 @@ class RobotController:
                 q_now = self.present_q[:5].copy()
                 err = float(np.max(np.abs(q_now - goal_q5)))
                 cmd_err = float(np.max(np.abs(self.cmd_q[:5] - goal_q5)))
+                # Only blend in the front white-key lane. Both measured and
+                # commanded tips must be inside the normal hover tolerance.
+                if queued_rebound and self._piano_queue:
+                    next_note, next_xyz, _, _ = self._piano_queue[0]
+                    if (next_xyz is not None and next_note != self._piano_current_note
+                            and not self.piano_cal.note_is_black(self._piano_current_note)
+                            and not self.piano_cal.note_is_black(next_note)):
+                        ee = self.kin.ee_state(q_now)
+                        plane = self.piano_cal.hover_plane_z(ee["x"], ee["y"])
+                        if (plane is not None and err <= tol_deg
+                                and min(ee["z"], self.cmd_ee["z"]) >= max(plane, next_xyz[2]) - 0.003
+                                and math.hypot(ee["x"] - goal_ee["x"], ee["y"] - goal_ee["y"]) <= 0.0065):
+                            return True
             if err <= tol_deg and cmd_err <= 1.2:
                 if tol_z_m is None and tol_xy_m is None:
                     return True
@@ -1572,7 +1586,8 @@ class RobotController:
                 if not self._command_pose_unlocked(q_hover, slew_deg_s=260.0, lin_m_s=0.55, p_coeff=rebound_p):
                     return False
             self._wake_event.set()
-            rebounded = self._wait_piano_pose(q_hover, tol_deg=3.2, timeout_s=0.65, tol_z_m=0.0045)
+            rebounded = self._wait_piano_pose(q_hover, tol_deg=3.2, timeout_s=0.65, tol_z_m=0.0045,
+                                              queued_rebound=hover_z_override is not None)
             if not rebounded and not self._piano_cancel.is_set():
                 with self._lock:
                     cur_z = self.kin.ee_state(self.present_q[:5])["z"]
@@ -1805,6 +1820,7 @@ class RobotController:
                                 self.status_msg = "OK"
                             return
                         note, hover_xyz, note_depth_m, note_beat_s = self._piano_queue.popleft()
+                        repeat = note == self._piano_current_note
                         self._piano_current_note = note
                     if hover_xyz is None:
                         self._piano_cancel.wait(timeout=note_beat_s)
@@ -1832,7 +1848,10 @@ class RobotController:
                     travel_timeout = max(0.85, dist_m / 0.16 + 0.55)
                     t_start = time.monotonic()
                     with self._lock:
-                        if not self._command_pose_unlocked(q_hover, slew_deg_s=200.0, lin_m_s=0.38, p_coeff=base_p):
+                        # A repeat can reuse the rebound target if it still matches.
+                        # Keep the arrival check, including measured XY and Z.
+                        reuse = repeat and np.allclose(self.target_q[:5], q_hover, atol=0.01)
+                        if not reuse and not self._command_pose_unlocked(q_hover, slew_deg_s=200.0, lin_m_s=0.38, p_coeff=base_p):
                             return
                         self._locked_z_m = float(hover_xyz[2])
                         qlen = len(self._piano_queue)
@@ -1856,7 +1875,7 @@ class RobotController:
                         with self._lock:
                             self._piano_queue.clear()
                         return
-                    hold_s = max(0.06, min(0.14, note_beat_s * 0.24))
+                    hold_s = max(0.06, min(0.14, note_beat_s * 0.15))
                     if not self._execute_strike_sync(note_depth_m, hold_s=hold_s, hover_z_override=float(hover_xyz[2])):
                         with self._lock:
                             cur_z = self.kin.ee_state(self.present_q[:5])["z"]
