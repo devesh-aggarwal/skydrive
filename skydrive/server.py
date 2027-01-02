@@ -160,7 +160,7 @@ def create_app(
             notes = [n for n in notes.replace(",", " ").split() if n]
         if not isinstance(notes, list) or not notes:
             return JSONResponse({"ok": False, "error": "Provide 'notes' list or string"}, status_code=400)
-        bpm = _finite_float(body.get("bpm", 95.0), 95.0)
+        bpm = _finite_float(body["bpm"], 95.0) if "bpm" in body else None
         raw_depth = body.get("depth_mm")
         depth_mm = None if raw_depth is None else _finite_float(raw_depth, 34.0)
         if len(notes) > 256:
@@ -281,7 +281,7 @@ def create_app(
             if isinstance(notes, str):
                 notes = [n for n in notes.replace(",", " ").split() if n]
             if isinstance(notes, list) and notes:
-                bpm = _finite_float(msg.get("bpm", 95.0), 95.0)
+                bpm = _finite_float(msg["bpm"], 95.0) if "bpm" in msg else None
                 robot.play_notes([str(n) for n in notes[:64]], bpm=bpm)
         elif cmd == "swap_cam_labels":
             cams_swapped = not cams_swapped

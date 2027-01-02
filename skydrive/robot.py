@@ -1477,6 +1477,7 @@ class RobotController:
         tol_z_m: float | None = None,
         tol_xy_m: float | None = None,
         queued_rebound: bool = False,
+        approach_from_above: bool = False,
     ) -> bool:
         goal_ee = self.kin.ee_state(goal_q5)
         deadline = time.monotonic() + timeout_s
@@ -1496,6 +1497,15 @@ class RobotController:
                 # commanded tips must be inside the normal hover tolerance.
                 if queued_rebound and self._piano_queue:
                     next_note, next_xyz, _, _ = self._piano_queue[0]
+                    # A repeat reverses vertically. Require both tips inside the
+                    # arrival band and the same calibrated target before reversing.
+                    if (next_xyz is not None and next_note == self._piano_current_note
+                            and not self.piano_cal.note_is_black(next_note)
+                            and err <= tol_deg and cmd_err <= 1.2):
+                        ee = self.kin.ee_state(q_now)
+                        if (min(ee["z"], self.cmd_ee["z"]) >= next_xyz[2] - 0.005
+                                and math.hypot(ee["x"] - next_xyz[0], ee["y"] - next_xyz[1]) <= 0.0065):
+                            return True
                     if (next_xyz is not None and next_note != self._piano_current_note
                             and not self.piano_cal.note_is_black(self._piano_current_note)
                             and not self.piano_cal.note_is_black(next_note)):
@@ -1510,10 +1520,14 @@ class RobotController:
                     return True
                 cur_ee = self.kin.ee_state(q_now)
                 z_ok = tol_z_m is None or abs(cur_ee["z"] - goal_ee["z"]) <= tol_z_m
+                # Gravity compensation can briefly overshoot upward on a hop.
+                # Allow a vertical descent once centered, keeping the low bound.
+                if approach_from_above and 0 < cur_ee["z"] - goal_ee["z"] <= 0.009:
+                    z_ok = True
                 xy_ok = tol_xy_m is None or math.hypot(cur_ee["x"] - goal_ee["x"], cur_ee["y"] - goal_ee["y"]) <= tol_xy_m
                 if z_ok and xy_ok:
                     return True
-            time.sleep(0.012)
+            self._piano_cancel.wait(0.004)
         return False
 
     def _execute_strike_sync(self, depth_m: float, hold_s: float = 0.12, hover_z_override: float | None = None) -> bool:
@@ -1563,13 +1577,13 @@ class RobotController:
             # corrupts trim_q, while preserving learned gravity feedforward for instant crisp rebound!)
             with self._lock:
                 self._freeze_trim = True
-                if not self._command_pose_unlocked(q_down, slew_deg_s=250.0, lin_m_s=0.52, p_coeff=30):
+                if not self._command_pose_unlocked(q_down, slew_deg_s=285.0, lin_m_s=0.62, p_coeff=30):
                     return False
                 self.status_msg = "STRIKING"
                 self.last_action = "STRIKE"
                 self.last_action_ts = time.time()
             self._wake_event.set()
-            if not self._wait_piano_pose(q_down, tol_deg=4.5, timeout_s=0.38):
+            if not self._wait_piano_pose(q_down, tol_deg=3.0, timeout_s=0.38, tol_z_m=0.005):
                 if self._piano_cancel.is_set():
                     return False
 
@@ -1583,7 +1597,7 @@ class RobotController:
             rebound_p = 28 if self.piano_mode else 16
             with self._lock:
                 self._freeze_trim = False
-                if not self._command_pose_unlocked(q_hover, slew_deg_s=260.0, lin_m_s=0.55, p_coeff=rebound_p):
+                if not self._command_pose_unlocked(q_hover, slew_deg_s=285.0, lin_m_s=0.62, p_coeff=rebound_p):
                     return False
             self._wake_event.set()
             rebounded = self._wait_piano_pose(q_hover, tol_deg=3.2, timeout_s=0.65, tol_z_m=0.0045,
@@ -1754,7 +1768,7 @@ class RobotController:
         hold_s = float(np.clip(hold_ms / 1000.0, 0.03, 1.0))
         return self._launch_piano_task(lambda: self._execute_strike_sync(depth_m, hold_s=hold_s))
 
-    def play_notes(self, notes: list[str], bpm: float = 95.0, depth_mm: float | None = None) -> bool:
+    def play_notes(self, notes: list[str], bpm: float | None = None, depth_mm: float | None = None) -> bool:
         """Queue-capable async move-and-strike for calibrated piano notes (safe auto-unfold + arrival verify)."""
         if not notes:
             return False
@@ -1763,7 +1777,7 @@ class RobotController:
                 self.status_msg = "CALIBRATE C4 & C5"
             return False
 
-        beat_s = 60.0 / float(np.clip(bpm, 30.0, 200.0))
+        beat_s = 60.0 / float(np.clip(95.0 if bpm is None else bpm, 30.0, 200.0))
 
         # Validate entire note list upfront before moving a single millimeter
         parsed_seq: list[tuple[str, np.ndarray | None, float, float]] = []
@@ -1781,7 +1795,9 @@ class RobotController:
                 return False
             key_type = "black" if self.piano_cal.note_is_black(note) else "white"
             note_depth_m = self.piano_cal.strike_depth_for(key_type) if depth_mm is None else float(depth_mm) / 1000.0
-            parsed_seq.append((note, hover_xyz, note_depth_m, beat_s))
+            # Untimed dashboard clicks should drain as soon as the key resets.
+            note_beat_s = 0.0 if bpm is None and len(notes) == 1 else beat_s
+            parsed_seq.append((note, hover_xyz, note_depth_m, note_beat_s))
 
         if not parsed_seq:
             return False
@@ -1851,7 +1867,7 @@ class RobotController:
                         # A repeat can reuse the rebound target if it still matches.
                         # Keep the arrival check, including measured XY and Z.
                         reuse = repeat and np.allclose(self.target_q[:5], q_hover, atol=0.01)
-                        if not reuse and not self._command_pose_unlocked(q_hover, slew_deg_s=200.0, lin_m_s=0.38, p_coeff=base_p):
+                        if not reuse and not self._command_pose_unlocked(q_hover, slew_deg_s=240.0, lin_m_s=0.45, p_coeff=base_p):
                             return
                         self._locked_z_m = float(hover_xyz[2])
                         qlen = len(self._piano_queue)
@@ -1860,7 +1876,8 @@ class RobotController:
                         self.last_action_ts = time.time()
                     self._wake_event.set()
                     arrived = self._wait_piano_pose(
-                        q_hover, tol_deg=3.5, timeout_s=travel_timeout, tol_z_m=0.005, tol_xy_m=0.0065
+                        q_hover, tol_deg=3.5, timeout_s=travel_timeout, tol_z_m=0.005, tol_xy_m=0.0065,
+                        approach_from_above=not self.piano_cal.note_is_black(note),
                     )
                     if not arrived:
                         if self._piano_cancel.is_set():
@@ -1875,7 +1892,7 @@ class RobotController:
                         with self._lock:
                             self._piano_queue.clear()
                         return
-                    hold_s = max(0.06, min(0.14, note_beat_s * 0.15))
+                    hold_s = max(0.055, min(0.12, note_beat_s * 0.14))
                     if not self._execute_strike_sync(note_depth_m, hold_s=hold_s, hover_z_override=float(hover_xyz[2])):
                         with self._lock:
                             cur_z = self.kin.ee_state(self.present_q[:5])["z"]

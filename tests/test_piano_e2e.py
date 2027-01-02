@@ -318,7 +318,20 @@ def test_queued_rebound_requires_white_lane_clearance() -> None:
     print("test_queued_rebound_requires_white_lane_clearance: PASS")
 
 
+def test_only_untimed_clicks_skip_beat() -> None:
+    rc, _ = _make_sim_piano_rc()
+    rc.piano_cal.c4_xyz = np.array([0.188, 0.0, 0.032])
+    rc.piano_cal.c5_xyz = np.array([0.188, -0.16, 0.032])
+    rc._piano_draining_queue = True
+    assert rc.play_notes(["E4"])
+    assert rc.play_notes(["E4"], bpm=120)
+    assert rc.play_notes(["E4", "D4"])
+    assert rc.play_notes(["R"])
+    assert [item[3] for item in rc._piano_queue] == [0.0, 0.5, 60 / 95, 60 / 95, 60 / 95]
+
+
 if __name__ == "__main__":
+    test_only_untimed_clicks_skip_beat()
     test_queued_rebound_requires_white_lane_clearance()
     test_wasd_holds_constant_hover_z_under_gravity_droop()
     test_white_vs_black_strikes_no_z_ratcheting()
