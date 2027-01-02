@@ -1577,7 +1577,7 @@ class RobotController:
             # corrupts trim_q, while preserving learned gravity feedforward for instant crisp rebound!)
             with self._lock:
                 self._freeze_trim = True
-                if not self._command_pose_unlocked(q_down, slew_deg_s=285.0, lin_m_s=0.62, p_coeff=30):
+                if not self._command_pose_unlocked(q_down, slew_deg_s=230.0, lin_m_s=0.48, p_coeff=28):
                     return False
                 self.status_msg = "STRIKING"
                 self.last_action = "STRIKE"
