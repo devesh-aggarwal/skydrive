@@ -1583,7 +1583,7 @@ class RobotController:
                 self.last_action = "STRIKE"
                 self.last_action_ts = time.time()
             self._wake_event.set()
-            if not self._wait_piano_pose(q_down, tol_deg=3.0, timeout_s=0.38, tol_z_m=0.005):
+            if not self._wait_piano_pose(q_down, tol_deg=4.5, timeout_s=0.22):
                 if self._piano_cancel.is_set():
                     return False
 
