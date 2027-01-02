@@ -330,7 +330,22 @@ def test_only_untimed_clicks_skip_beat() -> None:
     assert [item[3] for item in rc._piano_queue] == [0.0, 0.5, 60 / 95, 60 / 95, 60 / 95]
 
 
+def test_piano_trim_waits_for_whole_arm_to_settle() -> None:
+    rc, bus = _make_sim_piano_rc()
+    # A stationary elbow trails the command while the wrist is still moving.
+    bus.q[2] += 1.0
+    rc._prev_measured_q = bus.q.copy()
+    rc._prev_measured_q[3] -= 1.0
+    before = rc.trim_q.copy()
+    rc._tick(0.0125)
+    np.testing.assert_array_equal(rc.trim_q, before)
+    rc._prev_measured_q = bus.q.copy()
+    rc._tick(0.0125)
+    assert rc.trim_q[2] < before[2]
+
+
 if __name__ == "__main__":
+    test_piano_trim_waits_for_whole_arm_to_settle()
     test_only_untimed_clicks_skip_beat()
     test_queued_rebound_requires_white_lane_clearance()
     test_wasd_holds_constant_hover_z_under_gravity_droop()

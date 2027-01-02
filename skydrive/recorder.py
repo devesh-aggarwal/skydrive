@@ -207,6 +207,8 @@ class SessionRecorder:
                     "ee": st.get("ee"),
                     "target_ee": st.get("target_ee"),
                     "joints": st.get("joints"),
+                    "trim_joints": st.get("trim_joints"),
+                    "strike_timeouts": st.get("strike_timeouts"),
                 }
             )
         except Exception:

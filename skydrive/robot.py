@@ -162,6 +162,7 @@ class RobotController:
         self._piano_notes_played: int = 0
         self._piano_last_error: str = ""
         self._freeze_trim: bool = False
+        self._strike_timeouts = 0
         self._cool_parked: bool = False
         self._pending_cool_park: bool | None = None
         self._last_diag_ts: float = 0.0
@@ -768,6 +769,10 @@ class RobotController:
             deadband_err = np.sign(err_from_cmd) * np.maximum(np.abs(err_from_cmd) - deadband, 0.0)
             vel_thresh = 20.0 if self.piano_mode else 12.0
             at_target = (np.abs(tgt - cmd_q) < 1.5) & (meas_vel < vel_thresh)
+            # A stationary elbow during a moving wrist is tracking lag, not
+            # gravity error. Learn piano trim only once the whole arm settles.
+            if self.piano_mode and not np.all(at_target[:5]):
+                at_target[:] = False
             gain = 2.20 if self.piano_mode else 0.45
             max_trim = (
                 np.array([2.2, 6.0, 5.0, 3.0, 0.0, 0.0], dtype=np.float64)
@@ -1586,6 +1591,8 @@ class RobotController:
             if not self._wait_piano_pose(q_down, tol_deg=4.5, timeout_s=0.22):
                 if self._piano_cancel.is_set():
                     return False
+                with self._lock:
+                    self._strike_timeouts += 1
 
             # 2) Brief hold so the Steinway damper stays lifted for full resonant tone
             hold_s = float(np.clip(hold_s, 0.03, 1.0))
@@ -1593,10 +1600,10 @@ class RobotController:
             if self._piano_cancel.is_set():
                 return False
 
-            # 3) Clean rebound ALL THE WAY back to anchored hover_z (unfreeze trim so hover stays rock-solid!)
+            # Keep the same gravity compensation through the rebound. Learning
+            # while the key springs back biases each subsequent strike upward.
             rebound_p = 28 if self.piano_mode else 16
             with self._lock:
-                self._freeze_trim = False
                 if not self._command_pose_unlocked(q_hover, slew_deg_s=285.0, lin_m_s=0.62, p_coeff=rebound_p):
                     return False
             self._wake_event.set()
@@ -1989,6 +1996,7 @@ class RobotController:
                 "joints": {j: round(float(self.present_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
                 "target_joints": {j: round(float(self.target_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
                 "cmd_joints": {j: round(float(self.cmd_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
+                "strike_timeouts": self._strike_timeouts,
                 "trim_joints": {j: round(float(self.trim_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
                 "goal_joints": {j: round(float(goal_q[i]), 1) for i, j in enumerate(ALL_JOINTS)},
             }
